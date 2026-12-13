@@ -2883,6 +2883,9 @@ namespace bgfx
 	/// The D3D12 texture must be a single-layer, single-mip, single-sample 2D
 	/// texture used for sampling only. Submit it in COMMON state after producer
 	/// writes complete, and synchronize any later writes with bgfx GPU reads.
+	/// On macOS/Metal this accepts an IOSurfaceRef, imported as an
+	/// IOSurface-backed MTLTexture for sampling only. The caller must keep the
+	/// IOSurface alive for the lifetime of the imported texture.
 	/// Keep the native handle valid until import runs. bgfx does not close it.
 	/// A valid TextureHandle means the import was queued; the texture open
 	/// callback reports success on the render thread.

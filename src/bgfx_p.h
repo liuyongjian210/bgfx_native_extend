@@ -5131,12 +5131,15 @@ namespace bgfx
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
 			const RendererType::Enum renderer = m_renderCtx->getRendererType();
+			const bool isD3D11 = RendererType::Direct3D11 == renderer;
+			const bool isD3D12 = RendererType::Direct3D12 == renderer;
+			const bool isMetal = RendererType::Metal == renderer;
 			if (0 == nativeSharedRes
 			||  gpuIndex < -1
 			||  (gpuIndex >= 0 && !m_renderCtx->matchesGpuIndex(gpuIndex))
 			||  (GpuId::None != gpuId.type && !m_renderCtx->matchesGpuId(gpuId))
-			||  (RendererType::Direct3D11 != renderer && RendererType::Direct3D12 != renderer)
-			||  (RendererType::Direct3D12 == renderer
+			||  (!isD3D11 && !isD3D12 && !isMetal)
+			||  ((isD3D12 || isMetal)
 				&& (0 == width || 0 == height || format >= TextureFormat::Count
 					|| 0 != (flags & ~(uint64_t(BGFX_SAMPLER_BITS_MASK) | BGFX_TEXTURE_SRGB)))))
 			{

@@ -13,9 +13,11 @@
 
 #if BX_PLATFORM_OSX
 #	include <Cocoa/Cocoa.h>
+#	include <IOSurface/IOSurface.h>
 #endif // BX_PLATFORM_OSX
 
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #define UNIFORM_BUFFER_SIZE (8*1024*1024)
 
@@ -525,11 +527,103 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 		{
 		}
 
-		// MetaMP macOS: fork-added hooks are no-ops on Metal (shared texture
-		// fences are handled by the Syphon layer); m_device is the native device.
+		// MetaMP macOS: m_device is the native MTLDevice. Shared textures are
+		// IOSurfaces imported as MTLTextures; fences are handled by the producer.
 		void* getRendererDevice() const override { return (void*)m_device; }
 		bool matchesGpuId(const GpuId&) const override { return false; }
-		void* createTextureFromeSharedRes(TextureHandle, uintptr_t, uint64_t, uint16_t, uint16_t, TextureFormat::Enum) override { return 0; }
+
+		// Import an IOSurfaceRef as a Metal texture backed by shared memory.
+		// nativeSharedRes is a borrowed IOSurfaceRef: the caller keeps it alive
+		// for the lifetime of the imported bgfx texture. This is the Metal
+		// counterpart of D3D11::createFromNativeSharedRes and lets media frames
+		// (CEF OSR, decoders) reach the renderer without a CPU readback.
+		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t nativeSharedRes,
+			uint64_t flags, uint16_t width, uint16_t height, TextureFormat::Enum format) override
+		{
+#if BX_PLATFORM_OSX
+			IOSurfaceRef surface = reinterpret_cast<IOSurfaceRef>(nativeSharedRes);
+			if (NULL == surface || 0 == width || 0 == height
+			||  format >= TextureFormat::Count
+			||  IOSurfaceGetWidth(surface) < width
+			||  IOSurfaceGetHeight(surface) < height)
+			{
+				BX_WARN(false, "createTextureFromeSharedRes: invalid IOSurface/params");
+				return 0;
+			}
+
+			const TextureFormatInfo& tfi = s_textureFormat[format];
+			MTLPixelFormat pixelFormat = kMtlPixelFormatInvalid;
+			if (0 != (flags & BGFX_TEXTURE_SRGB) )
+			{
+				pixelFormat = tfi.m_fmtSrgb;
+			}
+			if (kMtlPixelFormatInvalid == pixelFormat)
+			{
+				pixelFormat = tfi.m_fmt;
+			}
+			if (kMtlPixelFormatInvalid == pixelFormat)
+			{
+				BX_WARN(false, "createTextureFromeSharedRes: unsupported format %d", format);
+				return 0;
+			}
+
+			MTLTextureDescriptor* desc = [MTLTextureDescriptor
+				texture2DDescriptorWithPixelFormat: pixelFormat
+				width: width
+				height: height
+				mipmapped: NO];
+			// An IOSurface-backed texture is sampled by the renderer; it is
+			// written by the producer on another device/process, so only
+			// ShaderRead usage is valid here. The IOSurface keeps its own
+			// storage and is retained by the resulting MTLTexture.
+			desc.usage = MTLTextureUsageShaderRead;
+			desc.swizzle = tfi.m_mapping;
+			// IOSurface-backed textures must use shared storage. Guard with the
+			// same SDK feature check the rest of this backend uses so older
+			// deployment targets still compile.
+			if (m_hasCPUCacheModesAndStorageModes)
+			{
+				desc.storageMode = MTLStorageModeShared;
+			}
+
+			id<MTLTexture> texture = [m_device newTextureWithDescriptor: desc
+				iosurface: surface
+				plane: 0];
+			if (nil == texture)
+			{
+				BX_WARN(false, "createTextureFromeSharedRes: newTextureWithDescriptor failed");
+				return 0;
+			}
+
+			TextureMtl& tex = m_textures[_handle.idx];
+			// The handle slot may be reused; release any previous texture first.
+			tex.destroy();
+			tex.m_sampler = getSamplerState(uint32_t(flags) );
+			// bgfx owns this MTLTexture and releases it in destroy(). The
+			// IOSurface itself stays alive in the producer (caller keeps it for
+			// the texture's lifetime), mirroring D3D11::createFromNativeSharedRes.
+			tex.m_ptr = texture;
+			tex.m_flags = flags & ~uint64_t(BGFX_SAMPLER_INTERNAL_SHARED);
+			tex.m_width = width;
+			tex.m_height = height;
+			tex.m_depth = 1;
+			tex.m_numMips = 1;
+			tex.m_type = TextureMtl::Texture2D;
+			tex.m_requestedFormat = uint8_t(format);
+			tex.m_textureFormat = uint8_t(format);
+
+			return (__bridge void*)texture;
+#else
+			BX_UNUSED(_handle);
+			BX_UNUSED(nativeSharedRes);
+			BX_UNUSED(flags);
+			BX_UNUSED(width);
+			BX_UNUSED(height);
+			BX_UNUSED(format);
+			return 0;
+#endif // BX_PLATFORM_OSX
+		}
+
 		void postFenceSignal(uintptr_t, uint32_t) override {}
 		void postSemaphore(const char*, uint32_t) override {}
 
