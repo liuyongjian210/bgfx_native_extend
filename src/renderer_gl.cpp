@@ -3398,7 +3398,7 @@ namespace bgfx { namespace gl
 			m_program[_handle.idx].destroy();
 		}
 
-		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t sharedRes)
+		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t sharedRes, uint64_t, uint16_t, uint16_t, TextureFormat::Enum)
 		{
 			m_textures[_handle.idx].createFromNativeSharedRes(sharedRes);
 			return NULL;
@@ -8898,7 +8898,7 @@ namespace bgfx { namespace gl
 		return NULL;
 	}
 
-	void rendererDestroy()
+	void rendererDestroy(void* /*ctx*/)
 	{
 	}
 } /* namespace gl */ } // namespace bgfx

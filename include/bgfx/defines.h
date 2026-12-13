@@ -455,6 +455,8 @@
 #define BGFX_RESET_DEPTH_CLAMP                    UINT32_C(0x00040000) //!< Enable depth clamp.
 #define BGFX_RESET_SUSPEND                        UINT32_C(0x00080000) //!< Suspend rendering.
 #define BGFX_RESET_TRANSPARENT_BACKBUFFER         UINT32_C(0x00100000) //!< Transparent backbuffer. Availability depends on: `BGFX_CAPS_TRANSPARENT_BACKBUFFER`.
+#define BGFX_RESET_MAIN_PRESENT_NO_VSYNC          UINT32_C(0x00200000) //!< Present the primary swap chain without V-Sync while retaining secondary swap chain intervals.
+#define BGFX_RESET_SINGLE_WINDOW_VSYNC            UINT32_C(0x00400000) //!< D3D11 on Win32: use V-Sync on one pending swap chain per context.
 
 #define BGFX_RESET_FULLSCREEN_SHIFT               0
 

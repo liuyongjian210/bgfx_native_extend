@@ -23,6 +23,9 @@
 #include "config.h"
 
 #include <inttypes.h>
+#include <functional>
+#include <bgfx/render_event.h>
+#include <vector>
 
 // Check handle, cannot be bgfx::kInvalidHandle and must be valid.
 #define BGFX_CHECK_HANDLE(_desc, _handleAlloc, _handle) \
@@ -2416,6 +2419,10 @@ namespace bgfx
 
 		void start(uint32_t frameNum)
 		{
+			for (auto& events : m_renderEvents)
+			{
+				events.clear();
+			}
 			m_perfStats.transientVbUsed = m_vboffset;
 			m_perfStats.transientIbUsed = m_iboffset;
 
@@ -2639,6 +2646,12 @@ namespace bgfx
 		int64_t m_waitSubmit;
 		int64_t m_waitRender;
 
+		struct RenderEvent
+		{
+			RenderEventCallback callback;
+			std::shared_ptr<void> data;
+		};
+		std::vector<RenderEvent> m_renderEvents[static_cast<uint8_t>(RenderEventPhase::Count)];
 		uint32_t m_frameNum;
 
 		bool m_capture;
@@ -3548,6 +3561,8 @@ namespace bgfx
 		virtual ~RendererContextI() = 0;
 		virtual RendererType::Enum getRendererType() const = 0;
 		virtual void* getRendererDevice() const = 0;
+		virtual bool matchesGpuIndex(int32_t) const { return false; }
+		virtual bool matchesGpuId(const GpuId&) const { return false; }
 		virtual const char* getRendererName() const = 0;
 		virtual bool isDeviceRemoved() = 0;
 		virtual void flip() = 0;
@@ -3567,7 +3582,7 @@ namespace bgfx
 		virtual void destroyShader(ShaderHandle _handle) = 0;
 		virtual void createProgram(ProgramHandle _handle, ShaderHandle _vsh, ShaderHandle _fsh) = 0;
 		virtual void destroyProgram(ProgramHandle _handle) = 0;
-		virtual void* createTextureFromeSharedRes(TextureHandle _handle,uintptr_t sharedRes) = 0;
+		virtual void* createTextureFromeSharedRes(TextureHandle _handle,uintptr_t sharedRes, uint64_t flags, uint16_t width, uint16_t height, TextureFormat::Enum format) = 0;
 		virtual void postFenceSignal(uintptr_t fence, uint32_t value) = 0;
 		virtual void postSemaphore(const char* fence, uint32_t value) = 0;
 		virtual void* createTexture(TextureHandle _handle, const Memory* _mem, uint64_t _flags, uint8_t _skip) = 0;
@@ -3578,6 +3593,8 @@ namespace bgfx
 		virtual void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) = 0;
 		virtual void overrideInternal(TextureHandle _handle, uintptr_t _ptr, uint16_t _layerIndex) = 0;
 		virtual uintptr_t getInternal(TextureHandle _handle) = 0;
+		virtual void* getRenderEventCommandContext() const { return nullptr; }
+		virtual uintptr_t getRenderEventTexture(TextureHandle) const { return 0; }
 		virtual void destroyTexture(TextureHandle _handle) = 0;
 		virtual void createFrameBuffer(FrameBufferHandle _handle, uint8_t _num, const Attachment* _attachment) = 0;
 		virtual void createFrameBuffer(FrameBufferHandle _handle, void* _nwh, uint32_t _width, uint32_t _height, TextureFormat::Enum _format, TextureFormat::Enum _depthFormat) = 0;
@@ -5107,11 +5124,30 @@ namespace bgfx
 			, uint16_t height
 			, TextureFormat::Enum format
 			, uint64_t flags
+			, int32_t gpuIndex
+			, GpuId gpuId
 			))
 		{
 			BGFX_MUTEX_SCOPE(m_resourceApiLock);
 
+			const RendererType::Enum renderer = m_renderCtx->getRendererType();
+			if (0 == nativeSharedRes
+			||  gpuIndex < -1
+			||  (gpuIndex >= 0 && !m_renderCtx->matchesGpuIndex(gpuIndex))
+			||  (GpuId::None != gpuId.type && !m_renderCtx->matchesGpuId(gpuId))
+			||  (RendererType::Direct3D11 != renderer && RendererType::Direct3D12 != renderer)
+			||  (RendererType::Direct3D12 == renderer
+				&& (0 == width || 0 == height || format >= TextureFormat::Count
+					|| 0 != (flags & ~(uint64_t(BGFX_SAMPLER_BITS_MASK) | BGFX_TEXTURE_SRGB)))))
+			{
+				return BGFX_INVALID_HANDLE;
+			}
+
 			TextureHandle handle = { m_textureHandle.alloc() };
+			if (!isValid(handle))
+			{
+				return handle;
+			}
 
 			TextureRef& ref = m_textureRef[handle.idx];
 			if (width * height == 0)
@@ -5152,6 +5188,10 @@ namespace bgfx
 			CommandBuffer& cmdbuf = getCommandBuffer(CommandBuffer::CreateTextureFromeSharedRes);
 			cmdbuf.write(handle);
 			cmdbuf.write(nativeSharedRes);
+			cmdbuf.write(flags);
+			cmdbuf.write(width);
+			cmdbuf.write(height);
+			cmdbuf.write(format);
 
 			return handle;
 		}
@@ -5813,6 +5853,7 @@ namespace bgfx
 		RenderFrame::Enum renderFrame(int32_t _msecs = -1);
 		void flushTextureUpdateBatch(CommandBuffer& _cmdbuf);
 		void rendererExecCommands(CommandBuffer& _cmdbuf);
+		void executeRenderEvents(RenderEventPhase _phase);
 
 #if BGFX_CONFIG_MULTITHREADED
 		void apiSemPost()

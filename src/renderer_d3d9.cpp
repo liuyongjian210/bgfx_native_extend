@@ -989,7 +989,7 @@ namespace bgfx { namespace d3d9
 			m_initialized = false;
 		}
 
-		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t sharedRes)
+		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t sharedRes, uint64_t, uint16_t, uint16_t, TextureFormat::Enum)
 		{
 			return 0;//m_textures[_handle.idx].createFromNativeSharedRes(sharedRes);
 		}

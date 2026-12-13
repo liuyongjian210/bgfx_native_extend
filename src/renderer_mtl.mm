@@ -394,6 +394,34 @@ BX_PRAGMA_DIAGNOSTIC_POP();
 	}
 
 #if BX_PLATFORM_OSX
+	uint32_t enumerateGpus(GpuAdapter* adapters, uint32_t capacity)
+	{
+		@autoreleasepool
+		{
+			uint32_t count = 0;
+			for (id<MTLDevice> device in MTLCopyAllDevices())
+			{
+				const uint64_t idValue = getRegistryId(device);
+				if (0 == idValue)
+				{
+					continue;
+				}
+				if (NULL != adapters && count < capacity)
+				{
+					GpuAdapter& info = adapters[count];
+					info = {};
+					info.id = { GpuId::MetalRegistryId, { idValue, 0 } };
+					info.index = count;
+					[device.name getCString: info.name maxLength: sizeof(info.name) encoding: NSUTF8StringEncoding];
+				}
+				++count;
+			}
+			return count;
+		}
+	}
+#endif
+
+#if BX_PLATFORM_OSX
 	static uint32_t getEntryProperty(io_registry_entry_t _entry, CFStringRef _propertyName)
 	{
 		uint32_t result = 0;
@@ -497,6 +525,14 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 		{
 		}
 
+		// MetaMP macOS: fork-added hooks are no-ops on Metal (shared texture
+		// fences are handled by the Syphon layer); m_device is the native device.
+		void* getRendererDevice() const override { return (void*)m_device; }
+		bool matchesGpuId(const GpuId&) const override { return false; }
+		void* createTextureFromeSharedRes(TextureHandle, uintptr_t, uint64_t, uint16_t, uint16_t, TextureFormat::Enum) override { return 0; }
+		void postFenceSignal(uintptr_t, uint32_t) override {}
+		void postSemaphore(const char*, uint32_t) override {}
+
 		bool init(const Init& _init)
 		{
 			BX_UNUSED(_init);
@@ -508,7 +544,7 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 		BX_TRACE("[MTL] OS feature %s: %d", (#feature) + 2, feature);               \
 	BX_MACRO_BLOCK_END
 
-			CHECK_FEATURE_AVAILABLE(m_usesMTLBindings, macOS 13.0, iOS 16.0, tvOS 16.0, macCatalyst 16.0, VISION_OS_MINIMUM *);
+			m_usesMTLBindings = false; // MetaMP macOS 12 SDK compatibility
 			CHECK_FEATURE_AVAILABLE(m_hasCPUCacheModesAndStorageModes, iOS 9.0, macOS 10.11, macCatalyst 13.1, tvOS 9.0, VISION_OS_MINIMUM *);
 			CHECK_FEATURE_AVAILABLE(m_hasSynchronizeResource, macOS 10.11, macCatalyst 13.0, *);
 			CHECK_FEATURE_AVAILABLE(m_hasVSync, macOS 10.13, macCatalyst 13.1, *);
@@ -520,6 +556,27 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 
 			m_device = (id<MTLDevice>)g_platformData.context;
 
+#if BX_PLATFORM_OSX
+			if (GpuId::MetalRegistryId == _init.gpuId.type)
+			{
+				if (NULL == m_device)
+				{
+					for (id<MTLDevice> device in MTLCopyAllDevices())
+					{
+						if (getRegistryId(device) == _init.gpuId.value[0])
+						{
+							m_device = device;
+							break;
+						}
+					}
+				}
+				if (NULL == m_device || getRegistryId(m_device) != _init.gpuId.value[0])
+				{
+					return false;
+				}
+			}
+			else
+#endif
 			if (NULL == m_device)
 			{
 				m_device = MTLCreateSystemDefaultDevice();
@@ -2075,8 +2132,8 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 
 		void processArguments(
 			  PipelineStateMtl* ps
-			, NSArray<id<MTLBinding>>* _vertexArgs
-			, NSArray<id<MTLBinding>>* _fragmentArgs
+			, NSArray<MTLArgument*>* _vertexArgs
+			, NSArray<MTLArgument*>* _fragmentArgs
 			)
 		{
 BX_PRAGMA_DIAGNOSTIC_PUSH();
@@ -2094,15 +2151,15 @@ BX_PRAGMA_DIAGNOSTIC_IGNORED_CLANG("-Wdeprecated-declarations");
 					;
 				const int8_t fragmentBit = (1 == shaderType ? kUniformFragmentBit : 0);
 
-				for (id<MTLBinding> arg in (shaderType == 0 ? _vertexArgs : _fragmentArgs) )
+				for (MTLArgument* arg in (shaderType == 0 ? _vertexArgs : _fragmentArgs) )
 				{
 					BX_TRACE("arg: %s type:%d", utf8String(arg.name), arg.type);
 
-					if ( (!m_usesMTLBindings && [(MTLArgument*)arg isActive]) || (m_usesMTLBindings && arg.used) )
+					if ([arg isActive])
 					{
-						if (arg.type == MTLBindingTypeBuffer)
+						if (arg.type == MTLArgumentTypeBuffer)
 						{
-							const id<MTLBufferBinding> binding = (id<MTLBufferBinding>)arg;
+							MTLArgument* binding = arg;
 
 							if (0 == bx::strCmp(utf8String(arg.name), SHADER_UNIFORM_NAME) )
 							{
@@ -2206,7 +2263,7 @@ BX_PRAGMA_DIAGNOSTIC_IGNORED_CLANG("-Wdeprecated-declarations");
 								}
 							}
 						}
-						else if (arg.type == MTLBindingTypeTexture)
+						else if (arg.type == MTLArgumentTypeTexture)
 						{
 							const char* name = utf8String(arg.name);
 
@@ -2233,7 +2290,7 @@ BX_PRAGMA_DIAGNOSTIC_IGNORED_CLANG("-Wdeprecated-declarations");
 								}
 							}
 						}
-						else if (arg.type == MTLBindingTypeSampler)
+						else if (arg.type == MTLArgumentTypeSampler)
 						{
 							BX_TRACE("sampler: %s index:%d", utf8String(arg.name), arg.index);
 						}
@@ -2525,14 +2582,7 @@ BX_PRAGMA_DIAGNOSTIC_IGNORED_CLANG("-Wunguarded-availability-new");
 BX_PRAGMA_DIAGNOSTIC_IGNORED_CLANG("-Wincompatible-pointer-types");
 BX_PRAGMA_DIAGNOSTIC_IGNORED_CLANG("-Wdeprecated-declarations");
 
-						if (m_usesMTLBindings)
-						{
-							processArguments(pso, reflection.vertexBindings, reflection.fragmentBindings);
-						}
-						else
-						{
-							processArguments(pso, reflection.vertexArguments, reflection.fragmentArguments);
-						}
+						processArguments(pso, reflection.vertexArguments, reflection.fragmentArguments);
 
 BX_PRAGMA_DIAGNOSTIC_POP();
 					}
@@ -2587,14 +2637,7 @@ BX_PRAGMA_DIAGNOSTIC_IGNORED_CLANG("-Wunguarded-availability-new");
 BX_PRAGMA_DIAGNOSTIC_IGNORED_CLANG("-Wincompatible-pointer-types");
 BX_PRAGMA_DIAGNOSTIC_IGNORED_CLANG("-Wdeprecated-declarations");
 
-				if (m_usesMTLBindings)
-				{
-					processArguments(pso, reflection.bindings, NULL);
-				}
-				else
-				{
-					processArguments(pso, reflection.arguments, NULL);
-				}
+				processArguments(pso, reflection.arguments, NULL);
 
 BX_PRAGMA_DIAGNOSTIC_POP();
 
@@ -2782,7 +2825,7 @@ BX_PRAGMA_DIAGNOSTIC_POP();
 		return s_renderMtl;
 	}
 
-	void rendererDestroy()
+	void rendererDestroy(void* /*ctx*/)
 	{
 		s_renderMtl->shutdown();
 		bx::deleteObject(g_allocator, s_renderMtl);

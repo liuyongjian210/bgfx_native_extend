@@ -9,6 +9,8 @@
 #	include <bx/pixelformat.h>
 #	include "renderer_vk.h"
 #	include "shader_spirv.h"
+#	include <array>
+#	include <vector>
 
 #if BX_PLATFORM_OSX
 #	import <Cocoa/Cocoa.h>
@@ -19,6 +21,81 @@
 
 namespace bgfx { namespace vk
 {
+	uint32_t enumerateGpus(GpuAdapter* adapters, uint32_t capacity)
+	{
+		void* library = bx::dlopen(
+#if BX_PLATFORM_WINDOWS
+			"vulkan-1.dll"
+#elif BX_PLATFORM_ANDROID
+			"libvulkan.so"
+#elif BX_PLATFORM_OSX
+			"libMoltenVK.dylib"
+#else
+			"libvulkan.so.1"
+#endif
+			);
+		if (NULL == library)
+		{
+			return 0;
+		}
+
+		uint32_t count = 0;
+		const auto getProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(bx::dlsym(library, "vkGetInstanceProcAddr"));
+		const auto create = NULL == getProc ? NULL
+			: reinterpret_cast<PFN_vkCreateInstance>(getProc(VK_NULL_HANDLE, "vkCreateInstance"));
+
+		VkApplicationInfo app = {};
+		app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+		app.apiVersion = VK_API_VERSION_1_1;
+		VkInstanceCreateInfo info = {};
+		info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+		info.pApplicationInfo = &app;
+		VkInstance instance = VK_NULL_HANDLE;
+		if (NULL != create && VK_SUCCESS == create(&info, NULL, &instance))
+		{
+			const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(getProc(instance, "vkDestroyInstance"));
+			const auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(getProc(instance, "vkEnumeratePhysicalDevices"));
+			const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(getProc(instance, "vkGetPhysicalDeviceProperties2"));
+			if (NULL != enumerate && NULL != properties && VK_SUCCESS == enumerate(instance, &count, NULL)
+			&&  NULL != adapters && 0 != capacity && 0 != count)
+			{
+				uint32_t written = bx::min(count, capacity);
+				std::vector<VkPhysicalDevice> devices(written);
+				const VkResult result = enumerate(instance, &written, devices.data());
+				if (VK_SUCCESS == result || VK_INCOMPLETE == result)
+				{
+					for (uint32_t ii = 0; ii < written; ++ii)
+					{
+						VkPhysicalDeviceIDProperties ids = {};
+						ids.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+						VkPhysicalDeviceProperties2 props = {};
+						props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+						props.pNext = &ids;
+						properties(devices[ii], &props);
+
+						GpuAdapter& adapter = adapters[ii];
+						adapter = {};
+						adapter.id.type = GpuId::VulkanUuid;
+						bx::memCopy(adapter.id.value, ids.deviceUUID, VK_UUID_SIZE);
+						adapter.index = ii;
+						bx::strCopy(adapter.name, sizeof(adapter.name), props.properties.deviceName);
+					}
+					if (VK_SUCCESS == result)
+					{
+						count = written;
+					}
+				}
+				else
+				{
+					count = 0;
+				}
+			}
+			destroy(instance, NULL);
+		}
+		bx::dlclose(library);
+		return count;
+	}
+
 	static BX_THREAD_LOCAL char s_viewName[BGFX_CONFIG_MAX_VIEWS][BGFX_CONFIG_MAX_VIEW_NAME];
 
 	inline void setViewType(ViewId _view, const bx::StringView _str)
@@ -1466,11 +1543,10 @@ VK_IMPORT_INSTANCE
 					goto error;
 				}
 
-				VkPhysicalDevice physicalDevices[4];
-				numPhysicalDevices = bx::min<uint32_t>(numPhysicalDevices, BX_COUNTOF(physicalDevices) );
+				std::vector<VkPhysicalDevice> physicalDevices(numPhysicalDevices);
 				result = vkEnumeratePhysicalDevices(m_instance
 					, &numPhysicalDevices
-					, physicalDevices
+					, physicalDevices.data()
 					);
 
 				if (VK_SUCCESS != result)
@@ -1479,16 +1555,23 @@ VK_IMPORT_INSTANCE
 					goto error;
 				}
 
-				Extension physicalDeviceExtensions[4][Extension::Count];
+				if (0 == numPhysicalDevices)
+				{
+					goto error;
+				}
+
+				std::vector<std::array<Extension, Extension::Count>> physicalDeviceExtensions(numPhysicalDevices);
 
 				uint32_t physicalDeviceIdx         = UINT32_MAX;
 				uint32_t fallbackPhysicalDeviceIdx = UINT32_MAX;
 
 				for (uint32_t ii = 0; ii < numPhysicalDevices; ++ii)
 				{
+					VkPhysicalDeviceIDProperties ids = {};
+					ids.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
 					VkPhysicalDeviceProperties2 pdp2;
 					pdp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-					pdp2.pNext = NULL;
+					pdp2.pNext = &ids;
 					vkGetPhysicalDeviceProperties2(physicalDevices[ii], &pdp2);
 
 					VkPhysicalDeviceProperties& pdp = pdp2.properties;
@@ -1511,11 +1594,25 @@ VK_IMPORT_INSTANCE
 						pdp.vendorID = BGFX_PCI_ID_SOFTWARE_RASTERIZER;
 					}
 
-					g_caps.gpu[ii].vendorId = uint16_t(pdp.vendorID);
-					g_caps.gpu[ii].deviceId = uint16_t(pdp.deviceID);
-					++g_caps.numGPUs;
+					if (ii < BX_COUNTOF(g_caps.gpu))
+					{
+						g_caps.gpu[ii].vendorId = uint16_t(pdp.vendorID);
+						g_caps.gpu[ii].deviceId = uint16_t(pdp.deviceID);
+						++g_caps.numGPUs;
+					}
 
-					if ( (BGFX_PCI_ID_NONE != g_caps.vendorId ||            0 != g_caps.deviceId)
+					if (GpuId::None != _init.gpuId.type)
+					{
+						const bool uuidMatches = GpuId::VulkanUuid == _init.gpuId.type
+							&& 0 == bx::memCmp(ids.deviceUUID, _init.gpuId.value, VK_UUID_SIZE);
+						const bool luidMatches = GpuId::DxgiLuid == _init.gpuId.type
+							&& ids.deviceLUIDValid && 0 == bx::memCmp(ids.deviceLUID, _init.gpuId.value, VK_LUID_SIZE);
+						if (uuidMatches || luidMatches)
+						{
+							physicalDeviceIdx = ii;
+						}
+					}
+					else if ( (BGFX_PCI_ID_NONE != g_caps.vendorId ||            0 != g_caps.deviceId)
 					&&   (BGFX_PCI_ID_NONE == g_caps.vendorId || pdp.vendorID == g_caps.vendorId)
 					&&   (               0 == g_caps.deviceId || pdp.deviceID == g_caps.deviceId) )
 					{
@@ -1565,11 +1662,16 @@ VK_IMPORT_INSTANCE
 					}
 
 					bx::memCopy(&physicalDeviceExtensions[ii][0], &s_extension[0], sizeof(s_extension) );
-					dumpExtensions(physicalDevices[ii], physicalDeviceExtensions[ii]);
+					dumpExtensions(physicalDevices[ii], physicalDeviceExtensions[ii].data());
 				}
 
 				if (UINT32_MAX == physicalDeviceIdx)
 				{
+					if (GpuId::None != _init.gpuId.type)
+					{
+						BX_TRACE("Init error: Requested Vulkan GPU is unavailable.");
+						goto error;
+					}
 					physicalDeviceIdx = UINT32_MAX == fallbackPhysicalDeviceIdx
 						? 0
 						: fallbackPhysicalDeviceIdx
@@ -2282,7 +2384,7 @@ VK_IMPORT_DEVICE
 			unloadRenderDoc(m_renderDocDll);
 		}
 
-		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t sharedRes)
+		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t sharedRes, uint64_t, uint16_t, uint16_t, TextureFormat::Enum)
 		{
 			return 0;//m_textures[_handle.idx].createFromNativeSharedRes(sharedRes);
 		}
@@ -2292,11 +2394,13 @@ VK_IMPORT_DEVICE
 		}
 		void postSemaphore(const char* fence, uint32_t value)
 		{
+#if BX_PLATFORM_WINDOWS
 			HANDLE sem = OpenSemaphore(SEMAPHORE_ALL_ACCESS, false, fence);
 			if (sem)
 			{
 				ReleaseSemaphore(sem, 1, NULL);
 			}
+#endif
 		}
 		RendererType::Enum getRendererType() const override
 		{

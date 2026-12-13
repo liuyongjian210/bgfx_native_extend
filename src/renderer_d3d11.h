@@ -6,6 +6,8 @@
 #ifndef BGFX_RENDERER_D3D11_H_HEADER_GUARD
 #define BGFX_RENDERER_D3D11_H_HEADER_GUARD
 
+#include "present_d3d11.h"
+
 #define USE_D3D11_DYNAMIC_LIB    (BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS)
 
 #if !USE_D3D11_DYNAMIC_LIB
@@ -369,6 +371,7 @@ namespace bgfx { namespace d3d11
 		ID3D11UnorderedAccessView* m_uav[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS-1];
 		ID3D11ShaderResourceView*  m_srv[BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS-1];
 		ID3D11DepthStencilView*    m_dsv;
+		D3D11PresentState m_presentState;
 		Dxgi::SwapChainI* m_swapChain;
 		void* m_nwh;
 

@@ -863,7 +863,8 @@ namespace bgfx { namespace d3d12
 #endif // USE_D3D12_DYNAMIC_LIB
 
 #if !BX_PLATFORM_LINUX
-			if (!m_dxgi.init(g_caps) )
+			if ((GpuId::None != _init.gpuId.type && NULL != g_platformData.context)
+			||  !m_dxgi.init(g_caps, _init.gpuId))
 			{
 				goto error;
 			}
@@ -1824,6 +1825,20 @@ namespace bgfx { namespace d3d12
 			return RendererType::Direct3D12;
 		}
 
+#if BX_PLATFORM_WINDOWS
+		bool matchesGpuId(const GpuId& _id) const override
+		{
+			const LUID luid = m_device->GetAdapterLuid();
+			const uint64_t value = (uint64_t(uint32_t(luid.HighPart)) << 32) | luid.LowPart;
+			return GpuId::DxgiLuid == _id.type && _id.value[0] == value;
+		}
+
+		bool matchesGpuIndex(int32_t _index) const override
+		{
+			return m_dxgi.matchesAdapterIndex(uint32_t(_index), m_device->GetAdapterLuid());
+		}
+#endif
+
 		void* getRendererDevice() const override
 		{
 			return m_device;
@@ -1969,9 +1984,60 @@ namespace bgfx { namespace d3d12
 			m_program[_handle.idx].destroy();
 		}
 
-		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t sharedRes)
+		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t sharedRes, uint64_t flags, uint16_t width, uint16_t height, TextureFormat::Enum format)
 		{
-			return 0;//m_textures[_handle.idx].createFromNativeSharedRes(sharedRes);
+			#if BX_PLATFORM_WINDOWS
+			TextureD3D12& texture = m_textures[_handle.idx];
+			texture.m_flags = flags;
+			texture.m_width = width;
+			texture.m_height = height;
+			texture.m_depth = 1;
+			texture.m_numLayers = 1;
+			texture.m_type = TextureD3D12::Texture2D;
+			texture.m_requestedFormat = uint8_t(format);
+			texture.m_textureFormat = uint8_t(format);
+			texture.m_numMips = 1;
+			texture.m_state = D3D12_RESOURCE_STATE_COMMON;
+
+			// Use a valid null SRV if the asynchronous import fails.
+			texture.m_srvd = {};
+			texture.m_srvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			texture.m_srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			texture.m_srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			texture.m_srvd.Texture2D.MipLevels = 1;
+
+			ID3D12Resource* resource = NULL;
+			const HRESULT result = m_device->OpenSharedHandle(
+				reinterpret_cast<HANDLE>(sharedRes), IID_PPV_ARGS(&resource));
+			if (FAILED(result))
+			{
+				BX_WARN(false, "D3D12 shared texture import failed (0x%08x).", uint32_t(result));
+				return NULL;
+			}
+
+			const D3D12_RESOURCE_DESC desc = getResourceDesc(resource);
+			const TextureFormatInfo& tfi = s_textureFormat[format];
+			const DXGI_FORMAT srvFormat = (flags & BGFX_TEXTURE_SRGB) ? tfi.m_fmtSrgb : tfi.m_fmtSrv;
+			if (D3D12_RESOURCE_DIMENSION_TEXTURE2D != desc.Dimension
+			||  desc.Width != width || desc.Height != height
+			||  1 != desc.DepthOrArraySize || 1 != desc.MipLevels || 1 != desc.SampleDesc.Count
+			||  0 != (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+			||  DXGI_FORMAT_UNKNOWN == srvFormat
+			||  desc.Format != srvFormat)
+			{
+				resource->Release();
+				BX_WARN(false, "D3D12 shared texture does not match the requested sampled 2D texture.");
+				return NULL;
+			}
+
+			texture.m_srvd.Format = srvFormat;
+			texture.m_srvd.Shader4ComponentMapping = tfi.m_mapping;
+			texture.m_ptr = resource;
+			g_callback->onTextureOpenCallback(_handle, width, height);
+			return resource;
+#else
+			return NULL;
+#endif
 		}
 
 		void postFenceSignal(uintptr_t fence, uint32_t value)
@@ -7668,7 +7734,7 @@ namespace bgfx { namespace d3d12
 		return NULL;
 	}
 
-	void rendererDestroy()
+	void rendererDestroy(void* /*ctx*/)
 	{
 	}
 } /* namespace d3d12 */ } // namespace bgfx

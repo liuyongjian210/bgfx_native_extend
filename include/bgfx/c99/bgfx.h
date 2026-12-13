@@ -713,6 +713,7 @@ typedef struct bgfx_init_limits_s
  */
 typedef struct bgfx_init_s
 {
+    bool multiRenderThreaded;
     
     /**
      * Select rendering backend. When set to RendererType::Count
@@ -758,6 +759,7 @@ typedef struct bgfx_init_s
      * custom allocator is thread safe.
      */
     bgfx_allocator_interface_t* allocator;
+    struct { uint32_t type; uint64_t value[2]; } gpuId;
 
 } bgfx_init_t;
 

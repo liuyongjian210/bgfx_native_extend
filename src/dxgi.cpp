@@ -206,7 +206,7 @@ namespace bgfx
 	{
 	}
 
-	bool Dxgi::init(Caps& _caps)
+	bool Dxgi::init(Caps& _caps, const GpuId& _gpuId)
 	{
 #if BX_PLATFORM_LINUX || BX_PLATFORM_WINDOWS
 
@@ -273,6 +273,29 @@ namespace bgfx
 			? D3D_DRIVER_TYPE_WARP
 			: D3D_DRIVER_TYPE_HARDWARE
 			;
+
+		if (GpuId::None != _gpuId.type)
+		{
+#if BX_PLATFORM_WINDOWS
+			IDXGIFactory4* factory4 = NULL;
+			if (GpuId::DxgiLuid != _gpuId.type || NULL == m_factory
+			||  FAILED(m_factory->QueryInterface(IID_PPV_ARGS(&factory4))))
+			{
+				return false;
+			}
+
+			const LUID luid = { DWORD(_gpuId.value[0]), LONG(_gpuId.value[0] >> 32) };
+			const HRESULT result = factory4->EnumAdapterByLuid(luid, IID_PPV_ARGS(&m_adapter));
+			factory4->Release();
+			if (FAILED(result))
+			{
+				return false;
+			}
+			m_driverType = D3D_DRIVER_TYPE_UNKNOWN;
+#else
+			return false;
+#endif
+		}
 
 		if (NULL != m_factory)
 		{
@@ -440,6 +463,76 @@ namespace bgfx
 		bx::dlclose(m_dxgiDll);
 		m_dxgiDll = NULL;
 	}
+
+#if BX_PLATFORM_WINDOWS
+	static uint64_t packAdapterLuid(LUID _luid)
+	{
+		return (uint64_t(uint32_t(_luid.HighPart)) << 32) | _luid.LowPart;
+	}
+
+	uint32_t enumerateDxgiGpus(RendererType::Enum _renderer, GpuAdapter* _adapters, uint32_t _capacity)
+	{
+		if (!((BX_ENABLED(BGFX_CONFIG_RENDERER_DIRECT3D11) && RendererType::Direct3D11 == _renderer)
+		   || (BX_ENABLED(BGFX_CONFIG_RENDERER_DIRECT3D12) && RendererType::Direct3D12 == _renderer)))
+		{
+			return 0;
+		}
+
+		void* library = bx::dlopen("dxgi.dll");
+		if (NULL == library)
+		{
+			return 0;
+		}
+
+		const auto createFactory = reinterpret_cast<PFN_CREATE_DXGI_FACTORY>(bx::dlsym(library, "CreateDXGIFactory1"));
+		IDXGIFactory1* factory = NULL;
+		uint32_t count = 0;
+		if (NULL != createFactory && SUCCEEDED(createFactory(IID_PPV_ARGS(&factory))))
+		{
+			IDXGIAdapter1* adapter = NULL;
+			while (SUCCEEDED(factory->EnumAdapters1(count, &adapter)))
+			{
+				if (NULL != _adapters && count < _capacity)
+				{
+					GpuAdapter& info = _adapters[count];
+					info = {};
+					info.index = count;
+
+					DXGI_ADAPTER_DESC1 desc;
+					if (SUCCEEDED(adapter->GetDesc1(&desc)))
+					{
+						info.id = { GpuId::DxgiLuid, { packAdapterLuid(desc.AdapterLuid), 0 } };
+						WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, info.name, sizeof(info.name), NULL, NULL);
+					}
+				}
+
+				adapter->Release();
+				++count;
+			}
+
+			factory->Release();
+		}
+
+		bx::dlclose(library);
+		return count;
+	}
+
+	bool Dxgi::matchesAdapterIndex(uint32_t _index, LUID _luid) const
+	{
+		IDXGIAdapter1* adapter = NULL;
+		if (NULL == m_factory || FAILED(m_factory->EnumAdapters1(_index, &adapter)))
+		{
+			return false;
+		}
+
+		DXGI_ADAPTER_DESC1 desc;
+		const HRESULT result = adapter->GetDesc1(&desc);
+		adapter->Release();
+		return SUCCEEDED(result)
+			&& desc.AdapterLuid.HighPart == _luid.HighPart
+			&& desc.AdapterLuid.LowPart == _luid.LowPart;
+	}
+#endif
 
 	void Dxgi::update(IUnknown* _device)
 	{

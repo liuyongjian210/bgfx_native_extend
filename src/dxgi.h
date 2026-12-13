@@ -77,13 +77,17 @@ namespace bgfx
 		Dxgi();
 
 		///
-		bool init(Caps& _caps);
+		bool init(Caps& _caps, const GpuId& _gpuId);
 
 		///
 		void shutdown();
 
 		///
 		void update(IUnknown* _device);
+
+#if BX_PLATFORM_WINDOWS
+		bool matchesAdapterIndex(uint32_t _index, LUID _luid) const;
+#endif
 
 		///
 		HRESULT createSwapChain(IUnknown* _device, const SwapChainDesc& _scd, SwapChainI** _swapChain);

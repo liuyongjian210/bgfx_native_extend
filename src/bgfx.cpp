@@ -11,6 +11,9 @@
 #include <bx/mutex.h>
 
 #include "topology.h"
+#include <bgfx/present.h>
+#include "frame_timing_p.h"
+#include <utility>
 
 #if BX_PLATFORM_OSX || BX_PLATFORM_IOS || BX_PLATFORM_VISIONOS
 #	include <objc/message.h>
@@ -24,13 +27,14 @@
 #	include <link.h> // dl_iterate_phdr
 #endif // BX_PLATFORM_*
 
+#include "present_d3d11.inl"
+
 BX_ERROR_RESULT(BGFX_ERROR_TEXTURE_VALIDATION,      BX_MAKEFOURCC('b', 'g', 0, 1) );
 BX_ERROR_RESULT(BGFX_ERROR_FRAME_BUFFER_VALIDATION, BX_MAKEFOURCC('b', 'g', 0, 2) );
 BX_ERROR_RESULT(BGFX_ERROR_IDENTIFIER_VALIDATION,   BX_MAKEFOURCC('b', 'g', 0, 3) );
 
 namespace bgfx
 {
-
 #define BGFX_API_THREAD_MAGIC UINT32_C(0x78666762)
 
 #if BGFX_CONFIG_MULTITHREADED
@@ -355,7 +359,11 @@ namespace bgfx
 	};
 
 	static BX_THREAD_LOCAL CallbackStub*  s_callbackStub  = NULL;
-	static BX_THREAD_LOCAL  AllocatorStub* s_allocatorStub = NULL;
+	// bgfx Memory can cross render contexts. Keep one allocator alive until
+	// the last initialized API thread has shut down its context.
+	static bx::Mutex s_allocatorMutex;
+	static AllocatorStub* s_allocatorStub = NULL;
+	static uint32_t s_allocatorUsers = 0;
 	static BX_THREAD_LOCAL  bool s_graphicsDebuggerPresent = false;
 
 	BX_THREAD_LOCAL CallbackI* g_callback = NULL;
@@ -377,6 +385,59 @@ namespace bgfx
 	BX_THREAD_LOCAL PlatformData g_platformData;
 
 	bool g_platformDataChangedSinceReset = false;
+
+    // Resolve using the API-thread view binding; only native output control crosses
+    // to the render thread. Offscreen views must never fall through to the main chain.
+    static int32_t resolveFrameSyncOutput(ViewId view, void*& window)
+    {
+        window = NULL;
+        if (view >= BGFX_CONFIG_MAX_VIEWS) return -1;
+        if (NULL == s_ctx) return -2;
+        BGFX_CHECK_API_THREAD();
+        if (g_caps.rendererType != RendererType::Direct3D11) return FrameSyncResult::UnsupportedBackend;
+        BGFX_MUTEX_SCOPE(s_ctx->m_resourceApiLock);
+        FrameBufferHandle fbh = s_ctx->m_view[view].m_fbh;
+        if (!isValid(fbh)) window = g_platformData.nwh;
+        else
+        {
+            if (!s_ctx->m_frameBufferHandle.isValid(fbh.idx)) return -4;
+            const FrameBufferRef& ref = s_ctx->m_frameBufferRef[fbh.idx];
+            if (!ref.m_window) return -4;
+            window = ref.un.m_nwh;
+        }
+        return NULL != window ? 0 : -2;
+    }
+
+    int32_t startFrameSync(ViewId view, uint32_t group, uint32_t barrier, bool blocking)
+    {
+        if (!group && barrier) return -1;
+        void* window;
+        int32_t result = resolveFrameSyncOutput(view, window);
+        return result ? result : startD3D11FrameSyncForWindow(window, group, barrier, blocking);
+    }
+
+    int32_t stopFrameSync(ViewId view)
+    {
+        void* window;
+        int32_t result = resolveFrameSyncOutput(view, window);
+        return result ? result : stopD3D11FrameSyncForWindow(window);
+    }
+
+    bool getFrameSyncStatus(ViewId view, FrameSyncStatus& status)
+    {
+        void* window;
+        int32_t result = resolveFrameSyncOutput(view, window);
+        if (result == FrameSyncResult::UnsupportedBackend)
+        {
+            status = {};
+            status.state = FrameSyncState::Unsupported;
+            status.rendererType = g_caps.rendererType;
+            status.lastError = result;
+            return true;
+        }
+        return !result && getFrameSyncStatusForWindow(window, status);
+    }
+
 
 	static Handle::TypeName s_typeName[] =
 	{
@@ -2424,7 +2485,10 @@ namespace bgfx
 
 		BGFX_PROFILER_SCOPE("bgfx/API thread frame", kColorSubmit);
 		// wait for render thread to finish
-		renderSemWait();
+		{
+			FrameTimingScope timing(g_frameTiming.apiWait);
+			renderSemWait();
+		}
 		frameNoRenderWait();
 
 		m_encoder[0].begin(m_submit, 0);
@@ -2442,6 +2506,7 @@ namespace bgfx
 
 	void Context::swap()
 	{
+		const int64_t swapStart = bx::getHPCounter();
 		freeDynamicBuffers();
 		m_submit->m_resolution = m_init.resolution;
 		m_init.resolution.reset &= ~BGFX_RESET_INTERNAL_FORCE;
@@ -2473,8 +2538,17 @@ namespace bgfx
 		if (!BX_ENABLED(BGFX_CONFIG_MULTITHREADED)
 		||  m_singleThreaded)
 		{
-			renderFrame();
+			g_frameTiming.swapBeforeRender += bx::getHPCounter() - swapStart;
+			{
+				FrameTimingScope timing(g_frameTiming.swapRender);
+				renderFrame();
+			}
 		}
+		else
+		{
+			g_frameTiming.swapBeforeRender += bx::getHPCounter() - swapStart;
+		}
+		const int64_t afterRenderStart = bx::getHPCounter();
 
 		uint32_t nextFrameNum = m_render->m_frameNum + 1;
 		m_submit->start(nextFrameNum);
@@ -2490,6 +2564,7 @@ namespace bgfx
 		int64_t now = bx::getHPCounter();
 		m_submit->m_perfStats.cpuTimeFrame = now - m_frameTimeLast;
 		m_frameTimeLast = now;
+		g_frameTiming.swapAfterRender += bx::getHPCounter() - afterRenderStart;
 	}
 
 	///
@@ -2547,6 +2622,22 @@ namespace bgfx
 	};
 #endif // BX_PLATFORM_OSX || BX_PLATFORM_IOS || BX_PLATFORM_VISIONOS
 
+	void Context::executeRenderEvents(RenderEventPhase _phase)
+	{
+		auto& events = m_render->m_renderEvents[static_cast<uint8_t>(_phase)];
+		if (events.empty())
+		{
+			return;
+		}
+
+		const RenderEventContext context(*m_renderCtx, m_render->m_frameNum);
+		for (const auto& event : events)
+		{
+			event.callback(context, event.data.get());
+		}
+		events.clear();
+	}
+
 	RenderFrame::Enum Context::renderFrame(int32_t _msecs)
 	{
 		BGFX_PROFILER_SCOPE("bgfx::renderFrame", kColorSubmit);
@@ -2558,26 +2649,37 @@ namespace bgfx
 		if (!m_flipAfterRender)
 		{
 			BGFX_PROFILER_SCOPE("bgfx/flip", kColorSubmit);
+			FrameTimingScope timing(g_frameTiming.renderFlip);
 			flip();
 		}
 
-		if (apiSemWait(_msecs) )
+		bool apiReady;
+		{
+			FrameTimingScope timing(g_frameTiming.renderApiWait);
+			apiReady = apiSemWait(_msecs);
+		}
+		if (apiReady)
 		{
 			{
 				BGFX_PROFILER_SCOPE("bgfx/Exec commands pre", kColorResource);
+				FrameTimingScope timing(g_frameTiming.renderCommandsPre);
 				rendererExecCommands(m_render->m_cmdPre);
 			}
 
 			if (m_rendererInitialized)
 			{
+				executeRenderEvents(RenderEventPhase::BeforeDraw);
 				{
 					BGFX_PROFILER_SCOPE("bgfx/Render submit", kColorSubmit);
+					FrameTimingScope timing(g_frameTiming.renderSubmit);
 					m_renderCtx->submit(m_render, m_clearQuad, m_textVideoMemBlitter);
 					m_flipped = false;
 				}
+				executeRenderEvents(RenderEventPhase::AfterDraw);
 
 				{
 					BGFX_PROFILER_SCOPE("bgfx/Screenshot", kColorResource);
+					FrameTimingScope timing(g_frameTiming.renderScreenshot);
 					for (uint8_t ii = 0, num = m_render->m_numScreenShots; ii < num; ++ii)
 					{
 						const ScreenShot& screenShot = m_render->m_screenShot[ii];
@@ -2588,6 +2690,7 @@ namespace bgfx
 
 			{
 				BGFX_PROFILER_SCOPE("bgfx/Exec commands post", kColorResource);
+				FrameTimingScope timing(g_frameTiming.renderCommandsPost);
 				rendererExecCommands(m_render->m_cmdPost);
 			}
 
@@ -2596,6 +2699,7 @@ namespace bgfx
 			if (m_flipAfterRender)
 			{
 				BGFX_PROFILER_SCOPE("bgfx/flip", kColorSubmit);
+				FrameTimingScope timing(g_frameTiming.renderFlip);
 				flip();
 			}
 		}
@@ -2888,7 +2992,15 @@ namespace bgfx
 		for (uint32_t ii = 0; ii < RendererType::Count; ++ii)
 		{
 			RendererType::Enum renderer = RendererType::Enum(ii);
-			if (s_rendererCreator[ii].supported)
+			const GpuId::Type gpuType = _init.gpuId.type;
+			const bool d3d = BX_ENABLED(BX_PLATFORM_WINDOWS)
+				&& (RendererType::Direct3D11 == renderer || RendererType::Direct3D12 == renderer);
+			const bool supportsGpu = GpuId::None == gpuType
+				|| (GpuId::DxgiLuid == gpuType && (d3d || (BX_ENABLED(BX_PLATFORM_WINDOWS) && RendererType::Vulkan == renderer)))
+				|| (GpuId::VulkanUuid == gpuType && RendererType::Vulkan == renderer)
+				|| (GpuId::MetalRegistryId == gpuType && BX_ENABLED(BX_PLATFORM_OSX) && RendererType::Metal == renderer);
+			if (s_rendererCreator[ii].supported && supportsGpu
+			&&  (GpuId::None == gpuType || RendererType::Count == _init.type || _init.type == renderer))
 			{
 				int32_t score = 0;
 				if (_init.type == renderer)
@@ -2969,7 +3081,10 @@ namespace bgfx
 				break;
 			}
 
-			s_rendererCreator[renderer].supported = false;
+			if (GpuId::None == _init.gpuId.type)
+			{
+				s_rendererCreator[renderer].supported = false;
+			}
 		}
 
 		return renderCtx;
@@ -3035,6 +3150,8 @@ namespace bgfx
 		{
 			uint8_t command;
 			_cmdbuf.read(command);
+			const bool postCommand = command > CommandBuffer::End;
+			const int64_t commandStart = postCommand ? bx::getHPCounter() : 0;
 
 			switch (command)
 			{
@@ -3312,7 +3429,14 @@ namespace bgfx
 					uintptr_t sharedRes;
 					_cmdbuf.read(sharedRes);
 					
-					m_renderCtx->createTextureFromeSharedRes(handle, sharedRes);
+					uint64_t flags;
+					_cmdbuf.read(flags);
+					uint16_t width, height;
+					TextureFormat::Enum format;
+					_cmdbuf.read(width);
+					_cmdbuf.read(height);
+					_cmdbuf.read(format);
+					m_renderCtx->createTextureFromeSharedRes(handle, sharedRes, flags, width, height, format);
 				}
 				break;
 			case CommandBuffer::PostFence:
@@ -3601,6 +3725,33 @@ namespace bgfx
 				BX_ASSERT(false, "Invalid command: %d", command);
 				break;
 			}
+			if (postCommand)
+			{
+				++g_frameTiming.renderPostCommandCount;
+				const int64_t ticks = bx::getHPCounter() - commandStart;
+				if (ticks > g_frameTiming.renderPostSlowestTicks)
+				{
+					const char* name = "unknown";
+					switch (command)
+					{
+					case CommandBuffer::RendererShutdownEnd:        name = "RendererShutdownEnd"; break;
+					case CommandBuffer::DestroyVertexLayout:        name = "DestroyVertexLayout"; break;
+					case CommandBuffer::DestroyIndexBuffer:         name = "DestroyIndexBuffer"; break;
+					case CommandBuffer::DestroyVertexBuffer:        name = "DestroyVertexBuffer"; break;
+					case CommandBuffer::DestroyDynamicIndexBuffer:  name = "DestroyDynamicIndexBuffer"; break;
+					case CommandBuffer::DestroyDynamicVertexBuffer: name = "DestroyDynamicVertexBuffer"; break;
+					case CommandBuffer::DestroyShader:              name = "DestroyShader"; break;
+					case CommandBuffer::DestroyProgram:             name = "DestroyProgram"; break;
+					case CommandBuffer::DestroyTexture:             name = "DestroyTexture"; break;
+					case CommandBuffer::DestroyFrameBuffer:         name = "DestroyFrameBuffer"; break;
+					case CommandBuffer::DestroyUniform:             name = "DestroyUniform"; break;
+					case CommandBuffer::ReadTexture:                name = "ReadTexture"; break;
+					default: break;
+					}
+					g_frameTiming.renderPostSlowestTicks = ticks;
+					g_frameTiming.renderPostSlowestCommand = name;
+				}
+			}
 		} while (!end);
 
 		flushTextureUpdateBatch(_cmdbuf);
@@ -3697,6 +3848,7 @@ namespace bgfx
 		, profile(BX_ENABLED(BGFX_CONFIG_DEBUG_ANNOTATION) )
 		, callback(NULL)
 		, allocator(NULL)
+		, gpuId{}
 	{
 	}
 
@@ -3770,15 +3922,22 @@ namespace bgfx
 
 		ErrorState::Enum errorState = ErrorState::Default;
 
-		if (NULL != init.allocator)
 		{
-			g_allocator = init.allocator;
-		}
-		else
-		{
-			bx::DefaultAllocator allocator;
-			g_allocator =
-				s_allocatorStub = BX_NEW(&allocator, AllocatorStub);
+			bx::MutexScope lock(s_allocatorMutex);
+			if (s_allocatorUsers == 0)
+			{
+				g_allocator = init.allocator;
+				if (g_allocator == NULL)
+				{
+					bx::DefaultAllocator allocator;
+					g_allocator = s_allocatorStub = BX_NEW(&allocator, AllocatorStub);
+				}
+			}
+			else if (init.allocator != (s_allocatorStub ? NULL : g_allocator))
+			{
+				return false;
+			}
+			++s_allocatorUsers;
 		}
 
 		if (NULL != init.callback)
@@ -3858,28 +4017,30 @@ namespace bgfx
 
 		BX_TRACE("Shutdown complete.");
 
-		if (NULL != s_allocatorStub)
 		{
-			s_allocatorStub->checkLeaks();
+			bx::MutexScope lock(s_allocatorMutex);
+			const bool lastUser = --s_allocatorUsers == 0;
+			if (lastUser && s_allocatorStub)
+			{
+				s_allocatorStub->checkLeaks();
+			}
+			if (s_callbackStub)
+			{
+				bx::deleteObject(g_allocator, s_callbackStub);
+				s_callbackStub = NULL;
+			}
+			if (lastUser)
+			{
+				if (s_allocatorStub)
+				{
+					bx::DefaultAllocator allocator;
+					bx::deleteObject(&allocator, s_allocatorStub);
+					s_allocatorStub = NULL;
+				}
+				g_allocator = NULL;
+			}
 		}
-
-		if (NULL != s_callbackStub)
-		{
-			bx::deleteObject(g_allocator, s_callbackStub);
-			s_callbackStub = NULL;
-		}
-
-		if (NULL != s_allocatorStub)
-		{
-			bx::DefaultAllocator allocator;
-			bx::deleteObject(&allocator, s_allocatorStub);
-			s_allocatorStub = NULL;
-		}
-
-		//s_ctx->s_threadIndex = 0;
-
-		g_callback    = NULL;
-		g_allocator   = NULL;
+		g_callback = NULL;
 	}
 
 	void reset(uint32_t _width, uint32_t _height, uint32_t _flags, TextureFormat::Enum _format)
@@ -4299,9 +4460,33 @@ namespace bgfx
 		s_ctx->end(_encoder);
 	}
 
+	BX_THREAD_LOCAL FrameTiming g_frameTiming = {};
+	BX_THREAD_LOCAL uint16_t g_blitGpuTimingView = UINT16_MAX;
+	BX_THREAD_LOCAL bool g_dxgiPresentSampling = false;
+
+	void setDxgiPresentSampling(bool enabled)
+	{
+		BGFX_CHECK_API_THREAD();
+		g_dxgiPresentSampling = enabled;
+	}
+
+	void setBlitGpuTimingView(uint16_t view)
+	{
+		BGFX_CHECK_API_THREAD();
+		g_blitGpuTimingView = view;
+	}
+
+	FrameTiming getFrameTiming()
+	{
+		return g_frameTiming;
+	}
+
 	uint32_t frame(bool _capture)
 	{
 		BGFX_CHECK_API_THREAD();
+		g_frameTiming = {};
+		if (s_ctx->m_singleThreaded && g_caps.rendererType == RendererType::Direct3D11)
+			g_frameTiming.frequency = bx::getHPFrequency();
 		return s_ctx->frame(_capture);
 	}
 
@@ -5088,15 +5273,81 @@ namespace bgfx
 		_height = bx::max<uint16_t>(1, _height);
 	}
 
+#if BX_PLATFORM_WINDOWS && (BGFX_CONFIG_RENDERER_DIRECT3D11 || BGFX_CONFIG_RENDERER_DIRECT3D12)
+	uint32_t enumerateDxgiGpus(RendererType::Enum, GpuAdapter*, uint32_t);
+#endif
+#if BGFX_CONFIG_RENDERER_VULKAN
+	namespace vk { uint32_t enumerateGpus(GpuAdapter*, uint32_t); }
+#endif
+#if BX_PLATFORM_OSX && BGFX_CONFIG_RENDERER_METAL
+	namespace mtl { uint32_t enumerateGpus(GpuAdapter*, uint32_t); }
+#endif
+
+	uint32_t enumerateGpus(RendererType::Enum renderer, GpuAdapter* adapters, uint32_t capacity)
+	{
+		BX_UNUSED(renderer, adapters, capacity);
+#if BGFX_CONFIG_RENDERER_VULKAN
+		if (RendererType::Vulkan == renderer)
+		{
+			return vk::enumerateGpus(adapters, capacity);
+		}
+#endif
+#if BX_PLATFORM_OSX && BGFX_CONFIG_RENDERER_METAL
+		if (RendererType::Metal == renderer)
+		{
+			return mtl::enumerateGpus(adapters, capacity);
+		}
+#endif
+#if BX_PLATFORM_WINDOWS && (BGFX_CONFIG_RENDERER_DIRECT3D11 || BGFX_CONFIG_RENDERER_DIRECT3D12)
+		return enumerateDxgiGpus(renderer, adapters, capacity);
+#else
+		return 0;
+#endif
+	}
+
 	TextureHandle createTextureFromeSharedRes(
 		  uintptr_t nativeSharedRes
 		, uint16_t width
 		, uint16_t height
 		, TextureFormat::Enum format
 		, uint64_t flags
+		, int32_t gpuIndex
 		)
 	{
-		return s_ctx->createTextureFromeSharedRes(nativeSharedRes, width, height, format, flags);
+		return s_ctx->createTextureFromeSharedRes(nativeSharedRes, width, height, format, flags, gpuIndex, {});
+	}
+
+	TextureHandle createTextureFromeSharedRes(uintptr_t nativeSharedRes, uint16_t width,
+		uint16_t height, TextureFormat::Enum format, uint64_t flags, GpuId gpuId)
+	{
+		return s_ctx->createTextureFromeSharedRes(nativeSharedRes, width, height, format, flags, -1, gpuId);
+	}
+
+	RenderEventContext::RenderEventContext(RendererContextI& _renderer, uint32_t _frameNumber)
+		: rendererType(_renderer.getRendererType())
+		, frameNumber(_frameNumber)
+		, device(_renderer.getRendererDevice())
+		, commandContext(_renderer.getRenderEventCommandContext())
+		, m_renderer(&_renderer)
+		, m_lookupTexture([](const RendererContextI& _context, TextureHandle _handle)
+			{
+				return _context.getRenderEventTexture(_handle);
+			})
+	{
+	}
+
+	bool enqueueRenderEvent(RenderEventPhase _phase, RenderEventCallback _callback,
+	                        std::shared_ptr<void> _data)
+	{
+		if (s_ctx == nullptr || _callback == nullptr || _phase >= RenderEventPhase::Count)
+		{
+			return false;
+		}
+
+		BGFX_CHECK_API_THREAD();
+		s_ctx->m_submit->m_renderEvents[static_cast<uint8_t>(_phase)].push_back(
+			{ _callback, std::move(_data) });
+		return true;
 	}
 
 	void postFenceSignal(uintptr_t fence, uint32_t value)

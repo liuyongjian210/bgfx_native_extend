@@ -4,10 +4,13 @@
  */
 
 #include "bgfx_p.h"
+#include <cstdlib>
 
 #if BGFX_CONFIG_RENDERER_DIRECT3D11
 #	include "renderer_d3d11.h"
+#	include "frame_timing_p.h"
 #	include <bx/pixelformat.h>
+#	include <cstdlib>
 
 namespace bgfx { namespace d3d11
 {
@@ -718,6 +721,11 @@ namespace bgfx { namespace d3d11
 
 		bool init(const Init& _init)
 		{
+#if BX_PLATFORM_WINDOWS
+			wchar_t enabled[2] = {};
+			m_queryGpuMemory = GetEnvironmentVariableW(L"METAMP_D3D11_QUERY_GPU_MEMORY", enabled, BX_COUNTOF(enabled)) == 1
+				&& enabled[0] == L'1';
+#endif
 			struct ErrorState
 			{
 				enum Enum
@@ -878,7 +886,8 @@ namespace bgfx { namespace d3d11
 			}
 #endif // USE_D3D11_DYNAMIC_LIB
 
-			if (!m_dxgi.init(g_caps) )
+			if ((GpuId::None != _init.gpuId.type && NULL != g_platformData.context)
+			||  !m_dxgi.init(g_caps, _init.gpuId))
 			{
 				goto error;
 			}
@@ -965,6 +974,7 @@ namespace bgfx { namespace d3d11
 					}
 
 					if (FAILED(hr)
+					&&  GpuId::None == _init.gpuId.type
 					&&  D3D_DRIVER_TYPE_WARP != m_dxgi.m_driverType)
 					{
 						// Try with WARP
@@ -1144,10 +1154,13 @@ namespace bgfx { namespace d3d11
 					}
 
 #if BX_PLATFORM_WINDOWS
-					DX_CHECK(m_dxgi.m_factory->MakeWindowAssociation( (HWND)g_platformData.nwh, 0
-						| DXGI_MWA_NO_WINDOW_CHANGES
-						| DXGI_MWA_NO_ALT_ENTER
-						) );
+					if (NULL != m_scd.nwh)
+					{
+						DX_CHECK(m_dxgi.m_factory->MakeWindowAssociation( (HWND)m_scd.nwh, 0
+							| DXGI_MWA_NO_WINDOW_CHANGES
+							| DXGI_MWA_NO_ALT_ENTER
+							) );
+					}
 #endif // BX_PLATFORM_WINDOWS
 
 					if (FAILED(hr) )
@@ -1631,6 +1644,7 @@ namespace bgfx { namespace d3d11
 			switch (errorState)
 			{
 			case ErrorState::LoadedDXGI:
+				m_presentState.close();
 				DX_RELEASE(m_annotation, 1);
 				DX_RELEASE_W(m_infoQueue, 0);
 				DX_RELEASE(m_msaaRt, 0);
@@ -1681,7 +1695,8 @@ namespace bgfx { namespace d3d11
 
 		void shutdown()
 		{
-			preReset();
+			preReset(true);
+			m_presentState.close();
 
 			if (NULL != m_ags)
 			{
@@ -1753,9 +1768,52 @@ namespace bgfx { namespace d3d11
 			return RendererType::Direct3D11;
 		}
 
+#if BX_PLATFORM_WINDOWS
+		bool matchesGpuId(const GpuId& _id) const override
+		{
+			const LUID luid = m_dxgi.m_adapterDesc.AdapterLuid;
+			const uint64_t value = (uint64_t(uint32_t(luid.HighPart)) << 32) | luid.LowPart;
+			return GpuId::DxgiLuid == _id.type && _id.value[0] == value;
+		}
+
+		bool matchesGpuIndex(int32_t _index) const override
+		{
+			IDXGIDevice* device = NULL;
+			if (FAILED(m_device->QueryInterface(IID_PPV_ARGS(&device))))
+			{
+				return false;
+			}
+
+			IDXGIAdapter* adapter = NULL;
+			const HRESULT result = device->GetAdapter(&adapter);
+			device->Release();
+			if (FAILED(result))
+			{
+				return false;
+			}
+
+			DXGI_ADAPTER_DESC desc;
+			const HRESULT descResult = adapter->GetDesc(&desc);
+			adapter->Release();
+			return SUCCEEDED(descResult) && m_dxgi.matchesAdapterIndex(uint32_t(_index), desc.AdapterLuid);
+		}
+#endif
+
 		void* getRendererDevice() const override
 		{
 			return m_device;
+		}
+
+		void* getRenderEventCommandContext() const override
+		{
+			return m_deviceCtx;
+		}
+
+		uintptr_t getRenderEventTexture(TextureHandle _handle) const override
+		{
+			return _handle.idx < BX_COUNTOF(m_textures)
+				? uintptr_t(m_textures[_handle.idx].m_ptr)
+				: 0;
 		}
 
 		const char* getRendererName() const override
@@ -1845,7 +1903,7 @@ namespace bgfx { namespace d3d11
 			m_program[_handle.idx].destroy();
 		}
 
-		void* createTextureFromeSharedRes(TextureHandle _handle,uintptr_t sharedRes)
+		void* createTextureFromeSharedRes(TextureHandle _handle, uintptr_t sharedRes, uint64_t, uint16_t, uint16_t, TextureFormat::Enum)
 		{
 			ID3D11ShaderResourceView* srv = m_textures[_handle.idx].createFromNativeSharedRes(sharedRes);
 			if (srv)
@@ -1926,7 +1984,9 @@ namespace bgfx { namespace d3d11
 		{
 			const TextureD3D11& texture = m_textures[_handle.idx];
 			D3D11_MAPPED_SUBRESOURCE mapped;
+			const int64_t mapStart = bx::getHPCounter();
 			DX_CHECK(m_deviceCtx->Map(texture.m_ptr, _mip, D3D11_MAP_READ, 0, &mapped) );
+			const int64_t mapEnd = bx::getHPCounter();
 
 			uint32_t srcWidth  = bx::uint32_max(1, texture.m_width >>_mip);
 			uint32_t srcHeight = bx::uint32_max(1, texture.m_height>>_mip);
@@ -1939,9 +1999,25 @@ namespace bgfx { namespace d3d11
 
 			uint32_t pitch = bx::uint32_min(srcPitch, dstPitch);
 
+			const int64_t copyStart = bx::getHPCounter();
 			bx::memCopy(dst, dstPitch, src, srcPitch, pitch, srcHeight);
+			const int64_t copyEnd = bx::getHPCounter();
 
 			m_deviceCtx->Unmap(texture.m_ptr, _mip);
+			const int64_t total = bx::getHPCounter() - mapStart;
+			auto& sample = g_frameTiming.slowestReadback;
+			++sample.count;
+			if (total > sample.totalTicks)
+			{
+				sample.totalTicks = total;
+				sample.mapTicks = mapEnd - mapStart;
+				sample.copyTicks = copyEnd - copyStart;
+				sample.width = srcWidth;
+				sample.height = srcHeight;
+				sample.rowBytes = pitch;
+				sample.textureIndex = _handle.idx;
+				sample.mip = _mip;
+			}
 		}
 
 		void resizeTexture(TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips, uint16_t _numLayers) override
@@ -2195,6 +2271,31 @@ namespace bgfx { namespace d3d11
 
 		void submitBlit(BlitState& _bs, uint16_t _view);
 
+		struct BlitGpuSample
+		{
+			ID3D11Query* disjoint = NULL;
+			ID3D11Query* begin = NULL;
+			ID3D11Query* end = NULL;
+			uint32_t frame = 0;
+			uint32_t width = 0;
+			uint32_t height = 0;
+			bool pending = false;
+
+			void reset()
+			{
+				if (disjoint) disjoint->Release();
+				if (begin) begin->Release();
+				if (end) end->Release();
+				*this = {};
+			}
+		};
+
+		BlitGpuSample* beginBlitGpuSample(uint16_t view, uint32_t frame, uint32_t width, uint32_t height);
+		void pollBlitGpuSamples(uint32_t frame);
+		BlitGpuSample m_blitGpuSamples[4];
+		uint32_t m_blitGpuSampleCounter = 0;
+		bool m_blitGpuSamplingFailed = false;
+
 		void submitUniformCache(UniformCacheState& _ucs, uint16_t _view);
 
 		void submit(Frame* _render, ClearQuad& _clearQuad, TextVideoMemBlitter& _textVideoMemBlitter) override;
@@ -2270,8 +2371,10 @@ namespace bgfx { namespace d3d11
 			}
 		}
 
-		void preReset()
+		void preReset(bool _shutdown = false)
 		{
+			const bool syncDetached = m_presentState.detach();
+			BGFX_FATAL(_shutdown || syncDetached, Fatal::UnableToInitialize, "Unable to leave NVAPI swap group before reset.");
 			m_needPresent = false;
 
 			if (m_timerQuerySupport)
@@ -2279,6 +2382,10 @@ namespace bgfx { namespace d3d11
 				m_gpuTimer.preReset();
 			}
 			m_occlusionQuery.preReset();
+			for (auto& sample : m_blitGpuSamples)
+				sample.reset();
+			m_blitGpuSamplingFailed = false;
+			m_blitGpuSampleCounter = 0;
 
 			if (NULL == g_platformData.backBufferDS)
 			{
@@ -2302,6 +2409,7 @@ namespace bgfx { namespace d3d11
 
 		void postReset()
 		{
+			m_presentState.attach(m_device, m_swapChain, m_scd.nwh);
 			if (NULL != m_swapChain)
 			{
 				ID3D11Texture2D* backBufferColor = NULL;
@@ -2377,17 +2485,53 @@ namespace bgfx { namespace d3d11
 
 		void flip() override
 		{
+			FrameTimingScope timing(g_frameTiming.flip);
 			if (!m_lost)
 			{
-				HRESULT hr = S_OK;
-				uint32_t syncInterval = BX_ENABLED(!BX_PLATFORM_WINDOWS)
+				// Process stop/start for every output even when no new image needs presenting.
+				m_presentState.apply();
+				const uint32_t syncInterval = BX_ENABLED(!BX_PLATFORM_WINDOWS)
 					? 1 // sync interval of 0 is not supported on WinRT
 					: !!(m_resolution.reset & BGFX_RESET_VSYNC)
 					;
+				bool singleWindowVsync = BX_ENABLED(BX_PLATFORM_WINDOWS)
+					&& syncInterval
+					&& (m_resolution.reset & BGFX_RESET_SINGLE_WINDOW_VSYNC)
+					&& !(m_needPresent && m_presentState.isHardwareSyncActive());
+				for (uint32_t ii = 1; ii < m_numWindows; ++ii)
+				{
+					auto& window = m_frameBuffers[m_windows[ii].idx];
+					window.m_presentState.apply();
+					if (singleWindowVsync && window.m_needPresent && window.m_presentState.isHardwareSyncActive())
+						singleWindowVsync = false;
+				}
 
+				// Prefer an active external window. Index zero leaves V-Sync on the main chain.
+				uint32_t vsyncWindow = 0;
+#if BX_PLATFORM_WINDOWS
+				if (singleWindowVsync)
+				{
+					for (uint32_t ii = 1; ii < m_numWindows; ++ii)
+					{
+						const auto& window = m_frameBuffers[m_windows[ii].idx];
+						if (!window.m_needPresent)
+							continue;
+						if (vsyncWindow == 0)
+							vsyncWindow = ii;
+						const HWND hwnd = static_cast<HWND>(window.m_nwh);
+						if (IsWindowVisible(hwnd) && !IsIconic(hwnd))
+						{
+							vsyncWindow = ii;
+							break;
+						}
+					}
+				}
+#endif
+				HRESULT hr = S_OK;
 				for (uint32_t ii = 1, num = m_numWindows; ii < num && SUCCEEDED(hr); ++ii)
 				{
-					hr = m_frameBuffers[m_windows[ii].idx].present(syncInterval);
+					const uint32_t interval = singleWindowVsync && ii != vsyncWindow ? 0 : syncInterval;
+					hr = m_frameBuffers[m_windows[ii].idx].present(interval);
 				}
 
 				if (SUCCEEDED(hr) )
@@ -2397,13 +2541,46 @@ namespace bgfx { namespace d3d11
 					{
 						uint32_t presentFlags = 0;
 
-						if (!syncInterval
-						&&  m_dxgi.tearingSupported() )
+						const uint32_t mainSyncInterval = (m_resolution.reset & BGFX_RESET_MAIN_PRESENT_NO_VSYNC)
+							|| (singleWindowVsync && vsyncWindow != 0)
+							? 0 : syncInterval;
+						if (!mainSyncInterval && m_dxgi.tearingSupported())
 						{
 							presentFlags |= DXGI_PRESENT_ALLOW_TEARING;
 						}
-
-						hr = m_swapChain->Present(syncInterval, presentFlags);
+						const int64_t mainStart = bx::getHPCounter();
+						hr = m_presentState.present(m_swapChain, mainSyncInterval, presentFlags);
+						const int64_t mainEnd = bx::getHPCounter();
+						g_frameTiming.mainPresent += mainEnd - mainStart;
+						g_frameTiming.present += mainEnd - mainStart;
+						if (g_dxgiPresentSampling && g_frameTiming.frequency)
+						{
+							static BX_THREAD_LOCAL uint32_t mainPresentCounter = 0;
+							const bool slow = mainEnd - mainStart >= g_frameTiming.frequency / 50;
+							if (slow || g_frameTiming.dxgiPresent.sampled || mainPresentCounter++ % 13 == 0)
+							{
+								auto& sample = g_frameTiming.mainDxgiPresent;
+								sample.sampled = true;
+								sample.syncInterval = mainSyncInterval;
+								sample.presentResult = hr;
+								sample.startQpc = mainStart;
+								sample.endQpc = mainEnd;
+								UINT lastPresent = 0;
+								DXGI_FRAME_STATISTICS stats = {};
+								sample.lastPresentResult = m_swapChain->GetLastPresentCount(&lastPresent);
+								sample.frameStatsResult = m_swapChain->GetFrameStatistics(&stats);
+								sample.queryTicks = bx::getHPCounter() - mainEnd;
+								if (SUCCEEDED(sample.lastPresentResult))
+									sample.lastPresentCount = lastPresent;
+								if (SUCCEEDED(sample.frameStatsResult))
+								{
+									sample.displayedPresentCount = stats.PresentCount;
+									sample.presentRefreshCount = stats.PresentRefreshCount;
+									sample.syncRefreshCount = stats.SyncRefreshCount;
+									sample.syncQpc = stats.SyncQPCTime.QuadPart;
+								}
+							}
+						}
 
 						m_needPresent = false;
 					}
@@ -3658,9 +3835,14 @@ namespace bgfx { namespace d3d11
 		Dxgi m_dxgi;
 		AGSContext* m_ags;
 		NvApi m_nvapi;
+		bool m_queryGpuMemory = false;
+		int64_t m_nextMemoryInfoSample = 0;
+		int64_t m_gpuMemoryUsed = -INT64_MAX;
+		int64_t m_gpuMemoryMax = -INT64_MAX;
 
 		D3D_FEATURE_LEVEL m_featureLevel;
 
+		D3D11PresentState m_presentState;
 		Dxgi::SwapChainI* m_swapChain;
 		ID3D11Texture2D*  m_msaaRt;
 
@@ -4514,24 +4696,43 @@ namespace bgfx { namespace d3d11
 		
 		ID3D11Resource* d3dSharedRes = NULL;
 		HRESULT result = s_renderD3D11->m_device->OpenSharedResource((HANDLE)nativeSharedRes, __uuidof(ID3D11Resource),(void**) & d3dSharedRes);
-		if (result != S_OK) {
+		if (FAILED(result) || NULL == d3dSharedRes) {
 			return nullptr;
 		}
 		ID3D11Texture2D* tex2d = nullptr;
-		d3dSharedRes->QueryInterface(__uuidof(ID3D11Texture2D), (void**)(&tex2d));
-		m_texture2d = tex2d;
-		tex2d->Release();
+		result = d3dSharedRes->QueryInterface(__uuidof(ID3D11Texture2D), (void**)(&tex2d));
+		if (FAILED(result) || NULL == tex2d)
+		{
+			DX_RELEASE(d3dSharedRes, 0);
+			return nullptr;
+		}
 
 		D3D11_TEXTURE2D_DESC tex2d_desc;
 		tex2d->GetDesc(&tex2d_desc);
 
-		m_flags     = BGFX_TEXTURE_NONE;
+        m_texture2d = tex2d;
+        m_flags = BGFX_TEXTURE_NONE;
 		m_width     = tex2d_desc.Width;
 		m_height    = tex2d_desc.Height;
 		m_depth     = 1;
 		m_numLayers = tex2d_desc.ArraySize;
 		m_numMips   = tex2d_desc.MipLevels;
 		m_type      = Texture2D;
+		m_requestedFormat = uint8_t(TextureFormat::RGBA8);
+		m_textureFormat   = uint8_t(TextureFormat::RGBA8);
+
+		for (uint8_t format = 0; format < uint8_t(TextureFormat::Count); ++format)
+		{
+			const TextureFormatInfo& info = s_textureFormat[format];
+			if (info.m_fmt == tex2d_desc.Format
+			||  info.m_fmtSrgb == tex2d_desc.Format
+			||  info.m_fmtSrv == tex2d_desc.Format)
+			{
+				m_requestedFormat = format;
+				m_textureFormat = format;
+				break;
+			}
+		}
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvd;
 		bx::memSet(&srvd, 0, sizeof(srvd));
@@ -4541,8 +4742,18 @@ namespace bgfx { namespace d3d11
 			srvd.ViewDimension = D3D_SRV_DIMENSION_TEXTURE2DMS;
 		srvd.Texture2D.MostDetailedMip = 0;
 		srvd.Texture2D.MipLevels = 1;
-		DX_CHECK(s_renderD3D11->m_device->CreateShaderResourceView(d3dSharedRes, &srvd, &m_srv));
-		m_isSharedRes = true;
+		result = s_renderD3D11->m_device->CreateShaderResourceView(m_texture2d, &srvd, &m_srv);
+		// The SRV and m_texture2d intentionally retain their own references.
+		// Do not use DX_RELEASE here: its debug refcount assertion expects this
+		// to be the final reference, which is not true on the successful path.
+		d3dSharedRes->Release();
+		d3dSharedRes = NULL;
+		if (FAILED(result) || NULL == m_srv)
+		{
+            destroy();
+            return nullptr;
+        }
+        m_isSharedRes = true;
 		return m_srv;
 	}
 
@@ -4905,8 +5116,8 @@ namespace bgfx { namespace d3d11
 		return directAccessPtr;
 	}
 
-	void TextureD3D11::destroy()
-	{
+    void TextureD3D11::destroy()
+    {
 		m_dar.destroy();
 
 		
@@ -5181,10 +5392,12 @@ namespace bgfx { namespace d3d11
 		m_nwh      = _nwh;
 		m_denseIdx = _denseIdx;
 		m_num      = 1;
+		m_presentState.attach(device, m_swapChain, m_nwh);
 	}
 
 	uint16_t FrameBufferD3D11::destroy()
 	{
+		m_presentState.close();
 		preReset(true);
 
 		DX_RELEASE(m_swapChain, 0);
@@ -5495,9 +5708,47 @@ namespace bgfx { namespace d3d11
 	{
 		if (m_needPresent)
 		{
-			HRESULT hr = m_swapChain->Present(_syncInterval, 0);
-			hr = !isLost(hr) ? S_OK : hr;
+			const int64_t start = bx::getHPCounter();
+			const HRESULT hr = m_presentState.present(m_swapChain, _syncInterval, 0);
+			const int64_t end = bx::getHPCounter();
+			g_frameTiming.present += end - start;
 			m_needPresent = false;
+
+			if (g_dxgiPresentSampling && g_frameTiming.frequency)
+			{
+				static BX_THREAD_LOCAL uint32_t presentCounter = 0;
+				static BX_THREAD_LOCAL const bool everyFrame = [] {
+					const char* value = std::getenv("METAMP_TRACE_OUTPUT_PRESENT_EVERY_FRAME");
+					return value && value[0] == '1' && value[1] == '\0';
+				}();
+				const bool periodic = presentCounter++ % 13 == 0;
+				const bool slow = end - start >= g_frameTiming.frequency / 50;
+				// A later slow output must replace an earlier periodic sample in this frame.
+				if (slow || ((everyFrame || periodic) && !g_frameTiming.dxgiPresent.sampled))
+				{
+					auto& sample = g_frameTiming.dxgiPresent;
+					sample.sampled = true;
+					sample.outputIndex = m_denseIdx;
+					sample.syncInterval = _syncInterval;
+					sample.presentResult = hr;
+					sample.startQpc = start;
+					sample.endQpc = end;
+					UINT lastPresent = 0;
+					DXGI_FRAME_STATISTICS stats = {};
+					sample.lastPresentResult = m_swapChain->GetLastPresentCount(&lastPresent);
+					sample.frameStatsResult = m_swapChain->GetFrameStatistics(&stats);
+					sample.queryTicks = bx::getHPCounter() - end;
+					if (SUCCEEDED(sample.lastPresentResult))
+						sample.lastPresentCount = lastPresent;
+					if (SUCCEEDED(sample.frameStatsResult))
+					{
+						sample.displayedPresentCount = stats.PresentCount;
+						sample.presentRefreshCount = stats.PresentRefreshCount;
+						sample.syncRefreshCount = stats.SyncRefreshCount;
+						sample.syncQpc = stats.SyncQPCTime.QuadPart;
+					}
+				}
+			}
 			return hr;
 		}
 
@@ -5718,12 +5969,79 @@ namespace bgfx { namespace d3d11
 		}
 	}
 
+	RendererContextD3D11::BlitGpuSample* RendererContextD3D11::beginBlitGpuSample(
+		uint16_t view, uint32_t frame, uint32_t width, uint32_t height)
+	{
+		if (!g_frameTiming.frequency || view != g_blitGpuTimingView || !m_timerQuerySupport
+		|| m_blitGpuSamplingFailed || (m_blitGpuSampleCounter++ % 8) != 0)
+			return NULL;
+
+		for (auto& sample : m_blitGpuSamples)
+		{
+			if (sample.pending)
+				continue;
+			if (!sample.disjoint)
+			{
+				const D3D11_QUERY_DESC disjoint = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+				const D3D11_QUERY_DESC timestamp = { D3D11_QUERY_TIMESTAMP, 0 };
+				if (FAILED(m_device->CreateQuery(&disjoint, &sample.disjoint))
+				|| FAILED(m_device->CreateQuery(&timestamp, &sample.begin))
+				|| FAILED(m_device->CreateQuery(&timestamp, &sample.end)))
+				{
+					sample.reset();
+					m_blitGpuSamplingFailed = true;
+					return NULL;
+				}
+			}
+			sample.frame = frame;
+			sample.width = width;
+			sample.height = height;
+			sample.pending = true;
+			m_deviceCtx->Begin(sample.disjoint);
+			m_deviceCtx->End(sample.begin);
+			return &sample;
+		}
+		return NULL;
+	}
+
+	void RendererContextD3D11::pollBlitGpuSamples(uint32_t frame)
+	{
+		constexpr UINT flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+		for (auto& sample : m_blitGpuSamples)
+		{
+			if (!sample.pending || frame - sample.frame < 2)
+				continue;
+			D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {};
+			uint64_t begin = 0, end = 0;
+			const HRESULT clock = m_deviceCtx->GetData(sample.disjoint, &disjoint, sizeof(disjoint), flags);
+			const HRESULT start = m_deviceCtx->GetData(sample.begin, &begin, sizeof(begin), flags);
+			const HRESULT finish = m_deviceCtx->GetData(sample.end, &end, sizeof(end), flags);
+			if (FAILED(clock) || FAILED(start) || FAILED(finish))
+			{
+				sample.pending = false;
+				continue;
+			}
+			if (clock != S_OK || start != S_OK || finish != S_OK)
+				continue;
+			sample.pending = false;
+			if (disjoint.Disjoint || !disjoint.Frequency || end < begin)
+				continue;
+			g_frameTiming.blitGpuFrequency = disjoint.Frequency;
+			g_frameTiming.blitGpuTicks = end - begin;
+			g_frameTiming.blitGpuFrame = sample.frame;
+			g_frameTiming.blitGpuWidth = sample.width;
+			g_frameTiming.blitGpuHeight = sample.height;
+			break;
+		}
+	}
+
 	void RendererContextD3D11::submitBlit(BlitState& _bs, uint16_t _view)
 	{
 		ID3D11DeviceContext* deviceCtx = m_deviceCtx;
 
 		while (_bs.hasItem(_view) )
 		{
+			const uint16_t blitView = _bs.m_frame->m_viewRemap[_bs.m_key.m_view];
 			const BlitItem& blit = _bs.advance();
 
 			const TextureD3D11& src = m_textures[blit.m_src.idx];
@@ -5751,9 +6069,63 @@ namespace bgfx { namespace d3d11
 			}
 			else
 			{
+				if (NULL == src.m_texture2d || NULL == dst.m_texture2d)
+				{
+					BX_WARN(false, "Skipping D3D11 blit with a null 2D resource.");
+					continue;
+				}
+
+				D3D11_TEXTURE2D_DESC srcDesc;
+				D3D11_TEXTURE2D_DESC dstDesc;
+				src.m_texture2d->GetDesc(&srcDesc);
+				dst.m_texture2d->GetDesc(&dstDesc);
+
+				if (blit.m_srcMip >= srcDesc.MipLevels
+				||  blit.m_dstMip >= dstDesc.MipLevels
+				||  blit.m_srcZ >= srcDesc.ArraySize
+				||  blit.m_dstZ >= dstDesc.ArraySize)
+				{
+					BX_WARN(false, "Skipping D3D11 blit with an invalid mip or array slice.");
+					continue;
+				}
+
+				if (srcDesc.Format != dstDesc.Format
+				||  srcDesc.SampleDesc.Count != dstDesc.SampleDesc.Count
+				||  srcDesc.SampleDesc.Quality != dstDesc.SampleDesc.Quality)
+				{
+					BX_WARN(false,
+						"Skipping incompatible D3D11 blit (src format %d samples %d/%d, dst format %d samples %d/%d).",
+						srcDesc.Format, srcDesc.SampleDesc.Count, srcDesc.SampleDesc.Quality,
+						dstDesc.Format, dstDesc.SampleDesc.Count, dstDesc.SampleDesc.Quality);
+					continue;
+				}
+
+				const uint32_t srcMipWidth  = bx::uint32_max(1, srcDesc.Width  >> blit.m_srcMip);
+				const uint32_t srcMipHeight = bx::uint32_max(1, srcDesc.Height >> blit.m_srcMip);
+				const uint32_t dstMipWidth  = bx::uint32_max(1, dstDesc.Width  >> blit.m_dstMip);
+				const uint32_t dstMipHeight = bx::uint32_max(1, dstDesc.Height >> blit.m_dstMip);
+				if (blit.m_srcX >= srcMipWidth || blit.m_srcY >= srcMipHeight
+				||  blit.m_dstX >= dstMipWidth || blit.m_dstY >= dstMipHeight)
+				{
+					BX_WARN(false, "Skipping out-of-bounds D3D11 blit origin.");
+					continue;
+				}
+
+				const uint32_t copyWidth = bx::uint32_min(
+					blit.m_width,
+					bx::uint32_min(srcMipWidth - blit.m_srcX, dstMipWidth - blit.m_dstX) );
+				const uint32_t copyHeight = bx::uint32_min(
+					blit.m_height,
+					bx::uint32_min(srcMipHeight - blit.m_srcY, dstMipHeight - blit.m_dstY) );
+				if (0 == copyWidth || 0 == copyHeight)
+				{
+					BX_WARN(false, "Skipping empty D3D11 blit.");
+					continue;
+				}
+
 				bool depthStencil = bimg::isDepth(bimg::TextureFormat::Enum(src.m_textureFormat) );
 				BX_ASSERT(!depthStencil
-					||  (blit.m_width == bx::uint32_max(1, src.m_width >> blit.m_srcMip) && blit.m_height == bx::uint32_max(1, src.m_height >> blit.m_srcMip))
+					||  (copyWidth == srcMipWidth && copyHeight == srcMipHeight)
 					, "When blitting depthstencil surface, source resolution must match destination."
 					);
 
@@ -5761,12 +6133,13 @@ namespace bgfx { namespace d3d11
 				box.left   = blit.m_srcX;
 				box.top    = blit.m_srcY;
 				box.front  = 0;
-				box.right  = blit.m_srcX + blit.m_width;
-				box.bottom = blit.m_srcY + blit.m_height;
+				box.right  = blit.m_srcX + copyWidth;
+				box.bottom = blit.m_srcY + copyHeight;
 				box.back   = 1;
 
 				const uint32_t srcZ = blit.m_srcZ;
 				const uint32_t dstZ = blit.m_dstZ;
+				auto* sample = beginBlitGpuSample(blitView, _bs.m_frame->m_frameNum, copyWidth, copyHeight);
 
 				deviceCtx->CopySubresourceRegion(dst.m_ptr
 					, dstZ*dst.m_numMips+blit.m_dstMip
@@ -5777,6 +6150,11 @@ namespace bgfx { namespace d3d11
 					, srcZ*src.m_numMips+blit.m_srcMip
 					, depthStencil ? NULL : &box
 					);
+				if (sample)
+				{
+					deviceCtx->End(sample->end);
+					deviceCtx->End(sample->disjoint);
+				}
 			}
 		}
 	}
@@ -5793,6 +6171,7 @@ namespace bgfx { namespace d3d11
 
 	void RendererContextD3D11::submit(Frame* _render, ClearQuad& _clearQuad, TextVideoMemBlitter& _textVideoMemBlitter)
 	{
+		FrameTimingScope timing(g_frameTiming.submit);
 		if (m_lost)
 		{
 			return;
@@ -5803,6 +6182,9 @@ namespace bgfx { namespace d3d11
 		{
 			return;
 		}
+
+		if (g_frameTiming.frequency)
+			pollBlitGpuSamples(_render->m_frameNum);
 
 		if (_render->m_capture)
 		{
@@ -5820,6 +6202,7 @@ namespace bgfx { namespace d3d11
 
 		if (m_timerQuerySupport)
 		{
+			FrameTimingScope timing(g_frameTiming.gpuQueries);
 			frameQueryIdx = m_gpuTimer.begin(BGFX_CONFIG_MAX_VIEWS, _render->m_frameNum);
 		}
 
@@ -6717,7 +7100,10 @@ namespace bgfx { namespace d3d11
 
 		if (UINT32_MAX != frameQueryIdx)
 		{
-			m_gpuTimer.end(frameQueryIdx);
+			{
+				FrameTimingScope timing(g_frameTiming.gpuQueries);
+				m_gpuTimer.end(frameQueryIdx);
+			}
 
 			const TimerQueryD3D11::Result& result = m_gpuTimer.m_result[BGFX_CONFIG_MAX_VIEWS];
 			double toGpuMs = 1000.0 / double(result.m_frequency);
@@ -6743,7 +7129,14 @@ namespace bgfx { namespace d3d11
 		perfStats.maxGpuLatency = maxGpuLatency;
 		perfStats.gpuFrameNum   = result.m_frameNum;
 		bx::memCopy(perfStats.numPrims, statsNumPrimsRendered, sizeof(perfStats.numPrims) );
-		m_nvapi.getMemoryInfo(perfStats.gpuMemoryUsed, perfStats.gpuMemoryMax);
+		if (m_queryGpuMemory && timeEnd >= m_nextMemoryInfoSample)
+		{
+			FrameTimingScope timing(g_frameTiming.memoryInfo);
+			m_nvapi.getMemoryInfo(m_gpuMemoryUsed, m_gpuMemoryMax);
+			m_nextMemoryInfoSample = bx::getHPCounter() + timerFreq;
+		}
+		perfStats.gpuMemoryUsed = m_gpuMemoryUsed;
+		perfStats.gpuMemoryMax  = m_gpuMemoryMax;
 
 		if (_render->m_debug & (BGFX_DEBUG_IFH|BGFX_DEBUG_STATS) )
 		{

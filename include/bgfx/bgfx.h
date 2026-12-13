@@ -729,6 +729,20 @@ namespace bgfx
 	///
 	/// @attention C99's equivalent binding is `bgfx_init_t`.
 	///
+	/// Backend-native adapter identity. An ID is valid in its own namespace.
+	struct GpuId
+	{
+		enum Type
+		{
+			None,
+			DxgiLuid,
+			VulkanUuid,
+			MetalRegistryId,
+		};
+		Type type;
+		uint64_t value[2];
+	};
+
 	struct Init
 	{
 		Init();
@@ -793,6 +807,8 @@ namespace bgfx
 		/// specified, bgfx uses the CRT allocator. Bgfx assumes
 		/// custom allocator is thread safe.
 		bx::AllocatorI* allocator;
+
+		GpuId gpuId; //!< Exact GPU identity; GpuId::None uses normal selection.
 	};
 
 	/// Memory release callback.
@@ -2850,12 +2866,47 @@ namespace bgfx
 		, uint16_t _numLayers
 		, TextureFormat::Enum _format
 		);
+	struct GpuAdapter
+	{
+		GpuId id;
+		uint32_t index;
+		char name[512];
+	};
+
+	/// Enumerate adapters before initialization. Returns the total count.
+	/// Pass NULL and capacity 0 to query the count. Unsupported renderers return 0.
+	uint32_t enumerateGpus(RendererType::Enum renderer, GpuAdapter* adapters, uint32_t capacity);
+
+	/// Queue import of a native shared texture on the render thread.
+	/// D3D11 accepts a legacy DXGI shared handle. D3D12 on Windows accepts an
+	/// ID3D12Resource NT handle with matching dimensions and a typed SRV format.
+	/// The D3D12 texture must be a single-layer, single-mip, single-sample 2D
+	/// texture used for sampling only. Submit it in COMMON state after producer
+	/// writes complete, and synchronize any later writes with bgfx GPU reads.
+	/// Keep the native handle valid until import runs. bgfx does not close it.
+	/// A valid TextureHandle means the import was queued; the texture open
+	/// callback reports success on the render thread.
+	/// gpuIndex = -1 uses the active renderer device. A nonnegative index
+	/// requires that device to match the backend's adapter enumeration.
+	/// On Windows D3D this is the DXGI EnumAdapters1 ordinal, compared by LUID.
+	/// Adapter ordinals are not persistent identifiers. A different GPU needs
+	/// its own renderer device; this call does not switch the active device.
 	TextureHandle createTextureFromeSharedRes(
 		  uintptr_t nativeSharedRes
 		, uint16_t width = 1
 		, uint16_t height = 1
 		, TextureFormat::Enum format = TextureFormat::RGBA32F
 		, uint64_t flags = 0
+		, int32_t gpuIndex = -1
+		);
+	/// Open on the active renderer only when its native GPU identity matches.
+	TextureHandle createTextureFromeSharedRes(
+		  uintptr_t nativeSharedRes
+		, uint16_t width
+		, uint16_t height
+		, TextureFormat::Enum format
+		, uint64_t flags
+		, GpuId gpuId
 		);
 	void postFenceSignal(uintptr_t fence, uint32_t value);
 	void postSemaphore(const char* name, uint32_t value);
