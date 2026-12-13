@@ -5141,7 +5141,8 @@ namespace bgfx
 			||  (!isD3D11 && !isD3D12 && !isMetal)
 			||  ((isD3D12 || isMetal)
 				&& (0 == width || 0 == height || format >= TextureFormat::Count
-					|| 0 != (flags & ~(uint64_t(BGFX_SAMPLER_BITS_MASK) | BGFX_TEXTURE_SRGB)))))
+					|| 0 != (flags & ~(uint64_t(BGFX_SAMPLER_BITS_MASK) | BGFX_TEXTURE_SRGB
+						| (isMetal ? BGFX_TEXTURE_BLIT_DST : 0) )) )))
 			{
 				return BGFX_INVALID_HANDLE;
 			}

@@ -572,11 +572,17 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 				width: width
 				height: height
 				mipmapped: NO];
-			// An IOSurface-backed texture is sampled by the renderer; it is
-			// written by the producer on another device/process, so only
-			// ShaderRead usage is valid here. The IOSurface keeps its own
-			// storage and is retained by the resulting MTLTexture.
+			// ShaderRead is always needed: media frames and exported surfaces
+			// are sampled by the renderer. When BGFX_TEXTURE_BLIT_DST is set
+			// the surface is also a copy destination (preview export pool),
+			// so add ShaderWrite; Metal validates usage at blit time and an
+			// IOSurface-backed texture created without it rejects
+			// copyFromTexture:toTexture:. Verified on macOS 12.2.1/Intel.
 			desc.usage = MTLTextureUsageShaderRead;
+			if (0 != (flags & BGFX_TEXTURE_BLIT_DST) )
+			{
+				desc.usage |= MTLTextureUsageShaderWrite;
+			}
 			desc.swizzle = tfi.m_mapping;
 			// IOSurface-backed textures must use shared storage. Guard with the
 			// same SDK feature check the rest of this backend uses so older
