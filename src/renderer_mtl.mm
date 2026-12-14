@@ -3728,7 +3728,7 @@ BX_PRAGMA_DIAGNOSTIC_POP();
 
 		const uint32_t resetFlags      = resolution.reset;
 		const uint32_t maxFrameLatency = resolution.maxFrameLatency;
-		const TextureFormat::Enum formatColor = TextureFormat::Count == _format
+		TextureFormat::Enum formatColor = TextureFormat::Count == _format
 			? resolution.formatColor
 			: _format
 			;
@@ -3759,10 +3759,36 @@ BX_PRAGMA_DIAGNOSTIC_POP();
 
 		{
 			m_metalLayer.drawableSize = CGSizeMake(_width, _height);
+#if BX_PLATFORM_OSX
+			MTLPixelFormat layerFormat = (resetFlags & BGFX_RESET_SRGB_BACKBUFFER)
+				? s_textureFormat[formatColor].m_fmtSrgb
+				: s_textureFormat[formatColor].m_fmt
+				;
+			// CAMetalLayer throws CAMetalLayerInvalid for formats it cannot
+			// present (notably MTLPixelFormatRGBA8Unorm, value 70). Clamp to
+			// the default BGRA8Unorm instead of aborting the process, and
+			// keep the internal format hash consistent with the layer.
+			const bool supportedLayerFormat =
+				   MTLPixelFormatBGRA8Unorm    == layerFormat
+				|| MTLPixelFormatBGRA8Unorm_sRGB == layerFormat
+				|| MTLPixelFormatRGBA16Float    == layerFormat
+				|| MTLPixelFormatRGB10A2Unorm   == layerFormat
+				|| MTLPixelFormatBGR10A2Unorm   == layerFormat
+				;
+			if (!supportedLayerFormat)
+			{
+				BX_WARN(false, "SwapChainMtl::resize: unsupported CAMetalLayer pixelFormat %d, using BGRA8Unorm",
+					(int)layerFormat);
+				layerFormat = MTLPixelFormatBGRA8Unorm;
+				formatColor = TextureFormat::BGRA8;
+			}
+			m_metalLayer.pixelFormat = layerFormat;
+#else
 			m_metalLayer.pixelFormat  = (resetFlags & BGFX_RESET_SRGB_BACKBUFFER)
 				? s_textureFormat[formatColor].m_fmtSrgb
 				: s_textureFormat[formatColor].m_fmt
 				;
+#endif // BX_PLATFORM_OSX
 		}
 
 		TextureDescriptor desc = newTextureDescriptor();
