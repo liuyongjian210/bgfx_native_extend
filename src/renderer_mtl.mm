@@ -551,6 +551,19 @@ static_assert(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNames
 				return 0;
 			}
 
+			// Metal aborts the process (rather than returning nil) when an
+			// IOSurface-backed texture has an unaligned row pitch. Reject it
+			// here so a bad producer degrades to a failed import instead of
+			// taking down the renderer.
+			const size_t surfaceBytesPerRow = IOSurfaceGetBytesPerRow(surface);
+			if (0 == surfaceBytesPerRow
+				||  surfaceBytesPerRow != IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, surfaceBytesPerRow) )
+			{
+				BX_WARN(false, "createTextureFromeSharedRes: unaligned IOSurface bytesPerRow %llu",
+					(unsigned long long)surfaceBytesPerRow);
+				return 0;
+			}
+
 			const TextureFormatInfo& tfi = s_textureFormat[format];
 			MTLPixelFormat pixelFormat = kMtlPixelFormatInvalid;
 			if (0 != (flags & BGFX_TEXTURE_SRGB) )
